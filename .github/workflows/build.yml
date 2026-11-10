@@ -64,14 +64,14 @@ jobs:
             -DVCPKG_OVERLAY_TRIPLETS="$env:GITHUB_WORKSPACE\cmake\triplets" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
 
-      - name: Build decoder smoke executables
+      - name: Build smoke executables
         shell: pwsh
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\vcpkg-binary-cache,readwrite
         run: |
           cmake --build build\windows-ci `
             --config Release `
-            --target mmvp_decode_smoke mmvp_audio_smoke mmvp_layout_smoke mmvp_scaler_smoke `
+            --target mmvp_decode_smoke mmvp_audio_smoke mmvp_layout_smoke mmvp_scaler_smoke mmvp_menu_smoke mmvp_skyrim_runtime_smoke mmvp_skyrim_renderer_smoke `
             --parallel
 
       - name: Run aspect-layout smoke test
@@ -82,14 +82,26 @@ jobs:
         shell: pwsh
         run: .\build\windows-ci\Release\mmvp_scaler_smoke.exe
 
-      - name: Build FOMOD
+      - name: Run Skyrim runtime smoke test
+        shell: pwsh
+        run: .\build\windows-ci\Release\mmvp_skyrim_runtime_smoke.exe
+
+      - name: Run Skyrim renderer smoke test
+        shell: pwsh
+        run: .\build\windows-ci\Release\mmvp_skyrim_renderer_smoke.exe
+
+      - name: Run menu playback smoke test
+        shell: pwsh
+        run: .\build\windows-ci\Release\mmvp_menu_smoke.exe .\tools\fixtures\menu-smoke.mp4
+
+      - name: Build Fallout 4 and Skyrim packages
         shell: pwsh
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\vcpkg-binary-cache,readwrite
         run: |
           cmake --build build\windows-ci `
             --config Release `
-            --target package_mod `
+            --target package_mod package_skyrim `
             --parallel
 
       - name: Validate package
@@ -212,12 +224,50 @@ jobs:
             }
           }
 
+          $skyrimArchive = Get-Item build\windows-ci\MainMenuVideoPlayer-Skyrim-*.zip
+          $skyrimExpanded = Join-Path $env:RUNNER_TEMP "mmvp-skyrim-package"
+          Expand-Archive -Path $skyrimArchive.FullName -DestinationPath $skyrimExpanded
+          foreach ($relativePath in @(
+            "SKSE\Plugins\MainMenuVideoPlayer.dll",
+            "SKSE\Plugins\MainMenuVideoPlayer.ini",
+            "MainMenuVideos\README.txt", "MainMenuAudio\README.txt",
+            "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt",
+            "licenses\FFmpeg-LGPL-2.1.txt"
+          )) {
+            if (-not (Test-Path (Join-Path $skyrimExpanded $relativePath) -PathType Leaf)) {
+              throw "Missing Skyrim package file: $relativePath"
+            }
+          }
+          $unexpectedSkyrimFiles = Get-ChildItem $skyrimExpanded -Recurse -File |
+            Where-Object { $_.Extension -in ".esp", ".esl", ".swf", ".bk2", ".bik" }
+          if ($unexpectedSkyrimFiles -or (Test-Path (Join-Path $skyrimExpanded "F4SE"))) {
+            throw "Unexpected game plugin, carrier, SWF or F4SE files in Skyrim package"
+          }
+          $skyrimDll = Get-Item (Join-Path $skyrimExpanded "SKSE\Plugins\MainMenuVideoPlayer.dll")
+          if ($skyrimDll.VersionInfo.FileVersion -ne "$expectedVersion.0") {
+            throw "Wrong Skyrim DLL version"
+          }
+          $skyrimExports = (& $dumpbinPath /nologo /exports $skyrimDll.FullName 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect Skyrim exports" }
+          foreach ($symbol in @("SKSEPlugin_Query", "SKSEPlugin_Load", "SKSEPlugin_Version")) {
+            if ($skyrimExports -notmatch "\b$symbol\b") { throw "Missing Skyrim export: $symbol" }
+          }
+          if ($skyrimExports -match "F4SEPlugin_") { throw "Skyrim DLL exports the wrong extender API" }
+
       - name: Upload FOMOD
         if: github.event_name != 'schedule'
         uses: actions/upload-artifact@v7
         with:
           name: MainMenuVideoPlayer-FOMOD
           path: build/windows-ci/package/installer/
+          if-no-files-found: error
+
+      - name: Upload Skyrim package
+        if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: MainMenuVideoPlayer-Skyrim
+          path: build/windows-ci/package-skyrim/
           if-no-files-found: error
 
       - name: Save vcpkg binary cache

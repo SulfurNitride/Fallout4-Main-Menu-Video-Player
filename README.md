@@ -2,6 +2,11 @@
 
 Main Menu Video Player lets Fallout 4 play your own videos on the main menu. Put your videos in the included folders, start the game through F4SE, and the mod handles the rest.
 
+A Skyrim SE/AE development port is also available as a separate build. See the
+[Skyrim installation instructions](package/skyrim/README.md) and
+[implementation and validation notes](docs/SKYRIM.md). The instructions below
+describe the Fallout 4 package.
+
 ## Requirements
 
 - [Fallout 4 Script Extender (F4SE)](https://f4se.silverlock.org/)
@@ -41,7 +46,25 @@ Common formats such as MP4, MKV, AVI, MOV, WebM, WMV, and MPEG are supported. Th
 
 When `MatchWindowAspect=1`, MMVP looks for a BK2 in `MainMenuVideos` whose aspect ratio matches Fallout's window and uses it as the stable main-menu carrier. This avoids fitting an ultrawide video inside the packaged 16:9 carrier and then having Fallout fit that carrier again. The packaged carrier remains the fallback when no matching BK2 is available, so non-16:9 MP4/MKV-only setups may still be letterboxed by Fallout. Set `MatchWindowAspect=0` if another menu mod already handles aspect correction.
 
-MMVP uses auto-threaded Bicubic scaling by default when a video does not match the presentation dimensions. Set `ScalingAlgorithm=Spline36` in the INI to opt into higher-quality resizing through FFmpeg's zscale filter. Spline36 has higher temporary CPU and system-memory requirements; all of its scaling resources are released when the main menu closes. Videos fill the detected presentation frame, so only source content outside that final aspect ratio is center-cropped.
+MMVP uses auto-threaded Bicubic scaling by default when a video does not match the presentation dimensions. Set `ScalingAlgorithm` in the INI to change it:
+
+| Value | Use it when |
+| --- | --- |
+| `Bicubic` (default) | Recommended for most users. |
+| `Spline36` | You want the highest-quality resize. It needs more CPU and temporary system memory; all of its resources are released when the main menu closes. |
+| `Lanczos` | You want a sharper picture than Bicubic without Spline36's extra memory. Heavier than Bicubic. |
+| `Bilinear` | Playback stutters or you have a slower CPU. Lighter than Bicubic with a slightly softer picture. |
+| `FastBilinear` | The weakest CPUs. The lightest and softest smooth option. |
+| `Area` | A video is larger than the menu and is being shrunk. When a video is being enlarged (the usual case) it looks identical to Bilinear. |
+| `Point` | Pixel art or very low-resolution videos. Blocky nearest-neighbour scaling that keeps edges crisp. |
+
+Videos fill the detected presentation frame, so only source content outside that final aspect ratio is center-cropped. If decoding cannot keep up, MMVP drops late frames instead of falling behind the audio, and records a note in the log suggesting a lighter option.
+
+HDR videos (HDR10/PQ and HLG) are converted to SDR automatically, because Fallout's menu is SDR-only. This does not depend on your display. Set `HdrToneMapping=0` to show them unconverted.
+
+## Unsupported videos
+
+If a video cannot be played (a corrupt file or a codec this build cannot decode), MMVP skips it and plays another one. The controls card in the upper-left names the skipped file and the reason, and the same reason is written to `Data/F4SE/Plugins/MainMenuVideoPlayer.log`. A skipped video is not retried until the next time the main menu opens.
 
 ## Main-menu controls
 
@@ -50,7 +73,7 @@ MMVP uses auto-threaded Bicubic scaling by default when a video does not match t
 | Tab | Play another random video |
 | Backspace | Stop the video |
 | Page Up | Increase video volume |
-| Page Down | Decrease video volume |
+| Page Down | Decrease video volume (steps follow a perceptual curve, so each press sounds similar) |
 | N | Play another dedicated soundtrack |
 | M | Toggle dedicated/original video audio |
 

@@ -5,6 +5,7 @@
 #include "BinkHook.h"
 #include "Config.h"
 #include "EngineSettings.h"
+#include "HelpCard.h"
 #include "InputRouter.h"
 #include "MainMenuMedia.h"
 #include "VideoLayout.h"
@@ -12,6 +13,8 @@
 #include "VideoScaling.h"
 
 #include <MinHook.h>
+
+#include <deque>
 
 namespace BinkHook
 {
@@ -92,6 +95,21 @@ namespace BinkHook
         std::mutex selectionMutex;
         std::filesystem::path previousSelection;
         std::filesystem::path currentSelection;
+        // One-line explanation shown on the help card, for example when a
+        // video was skipped because it is unsupported.
+        std::wstring currentNotice;
+        // Videos that could not be played this menu session; never picked again.
+        std::vector<std::filesystem::path> failedSelections;
+        // Serializes everything that changes which video is playing: hotkey
+        // commands, failure recovery, the first selection and menu teardown.
+        std::mutex activationMutex;
+        // Last picture shown, held on screen while the next video starts so
+        // switching never flashes black.
+        std::atomic<std::shared_ptr<const VideoFrame>> heldFrame;
+        std::atomic<bool> failureCommandQueued{ false };
+        std::atomic<std::uint64_t> copyCallCount{ 0 };
+        std::atomic<std::uint64_t> distinctFrameCount{ 0 };
+        std::atomic<std::uint64_t> lastCopiedSerial{ 0 };
         std::optional<std::filesystem::path> pendingOverrideAudio;
         std::mt19937_64 selectionRandom{ std::random_device{}() };
 
@@ -115,23 +133,35 @@ namespace BinkHook
                 presentationHeight.load(std::memory_order_acquire));
         }
 
-        std::optional<std::filesystem::path>
-        SelectMainMenuVideo(const bool includeBink = true)
+        // Videos in the configured folder, or in the default folder when the
+        // configured one has none.
+        std::vector<std::filesystem::path>
+        ScanMainMenuCandidates(const bool includeBink)
         {
-            auto directory = Config::MainMenuDirectory();
+            const auto directory = Config::MainMenuDirectory();
             auto candidates = MainMenuMedia::ScanVideos(
                 directory, Config::RecursiveMediaScan(), includeBink);
             if (candidates.empty() &&
                 directory != std::filesystem::path("Data/MainMenuVideos")) {
-                directory = "Data/MainMenuVideos";
                 candidates = MainMenuMedia::ScanVideos(
-                    directory, Config::RecursiveMediaScan(), includeBink);
+                    "Data/MainMenuVideos", Config::RecursiveMediaScan(),
+                    includeBink);
             }
+            return candidates;
+        }
+
+        std::optional<std::filesystem::path>
+        SelectMainMenuVideo(const bool includeBink = true)
+        {
+            auto candidates = ScanMainMenuCandidates(includeBink);
+            std::scoped_lock lock(selectionMutex);
+            std::erase_if(candidates, [&](const std::filesystem::path& path) {
+                return std::ranges::contains(failedSelections, path);
+            });
             if (candidates.empty()) {
                 return std::nullopt;
             }
 
-            std::scoped_lock lock(selectionMutex);
             std::ranges::shuffle(candidates, selectionRandom);
             if (candidates.size() > 1 &&
                 candidates.front() == previousSelection) {
@@ -154,230 +184,97 @@ namespace BinkHook
             helpRevision.fetch_add(1, std::memory_order_release);
         }
 
-        std::string VirtualKeyName(const std::uint32_t key)
+        std::wstring VirtualKeyName(const std::uint32_t key)
         {
             switch (key) {
             case 0:
-                return "DISABLED";
+                return L"DISABLED";
             case VK_BACK:
-                return "BACKSPACE";
+                return L"BACKSPACE";
             case VK_TAB:
-                return "TAB";
+                return L"TAB";
             case VK_PRIOR:
-                return "PAGE UP";
+                return L"PAGE UP";
             case VK_NEXT:
-                return "PAGE DOWN";
+                return L"PAGE DOWN";
             case VK_SPACE:
-                return "SPACE";
+                return L"SPACE";
             case VK_ESCAPE:
-                return "ESC";
+                return L"ESC";
             default:
                 if (key >= 'A' && key <= 'Z') {
-                    return std::string(1, static_cast<char>(key));
+                    return std::wstring(1, static_cast<wchar_t>(key));
                 }
                 if (key >= VK_F1 && key <= VK_F24) {
-                    return std::format("F{}", key - VK_F1 + 1);
+                    return std::format(L"F{}", key - VK_F1 + 1);
                 }
-                return std::format("VK {}", key);
+                return std::format(L"VK {}", key);
             }
         }
 
-        std::array<std::uint8_t, 7> Glyph(const char character)
+        // File names are shown as wide text (never narrowed through the ANSI
+        // code page) and rendered with GDI, so non-Latin names work.
+        std::wstring DisplayName(const std::filesystem::path& path)
         {
-            switch (static_cast<char>(
-                std::toupper(static_cast<unsigned char>(character)))) {
-            case 'A':
-                return { 14, 17, 17, 31, 17, 17, 17 };
-            case 'B':
-                return { 30, 17, 17, 30, 17, 17, 30 };
-            case 'C':
-                return { 14, 17, 16, 16, 16, 17, 14 };
-            case 'D':
-                return { 30, 17, 17, 17, 17, 17, 30 };
-            case 'E':
-                return { 31, 16, 16, 30, 16, 16, 31 };
-            case 'F':
-                return { 31, 16, 16, 30, 16, 16, 16 };
-            case 'G':
-                return { 14, 17, 16, 23, 17, 17, 15 };
-            case 'H':
-                return { 17, 17, 17, 31, 17, 17, 17 };
-            case 'I':
-                return { 31, 4, 4, 4, 4, 4, 31 };
-            case 'J':
-                return { 1, 1, 1, 1, 17, 17, 14 };
-            case 'K':
-                return { 17, 18, 20, 24, 20, 18, 17 };
-            case 'L':
-                return { 16, 16, 16, 16, 16, 16, 31 };
-            case 'M':
-                return { 17, 27, 21, 21, 17, 17, 17 };
-            case 'N':
-                return { 17, 25, 21, 19, 17, 17, 17 };
-            case 'O':
-                return { 14, 17, 17, 17, 17, 17, 14 };
-            case 'P':
-                return { 30, 17, 17, 30, 16, 16, 16 };
-            case 'Q':
-                return { 14, 17, 17, 17, 21, 18, 13 };
-            case 'R':
-                return { 30, 17, 17, 30, 20, 18, 17 };
-            case 'S':
-                return { 15, 16, 16, 14, 1, 1, 30 };
-            case 'T':
-                return { 31, 4, 4, 4, 4, 4, 4 };
-            case 'U':
-                return { 17, 17, 17, 17, 17, 17, 14 };
-            case 'V':
-                return { 17, 17, 17, 17, 17, 10, 4 };
-            case 'W':
-                return { 17, 17, 17, 21, 21, 21, 10 };
-            case 'X':
-                return { 17, 17, 10, 4, 10, 17, 17 };
-            case 'Y':
-                return { 17, 17, 10, 4, 4, 4, 4 };
-            case 'Z':
-                return { 31, 1, 2, 4, 8, 16, 31 };
-            case '0':
-                return { 14, 17, 19, 21, 25, 17, 14 };
-            case '1':
-                return { 4, 12, 4, 4, 4, 4, 14 };
-            case '2':
-                return { 14, 17, 1, 2, 4, 8, 31 };
-            case '3':
-                return { 30, 1, 1, 14, 1, 1, 30 };
-            case '4':
-                return { 2, 6, 10, 18, 31, 2, 2 };
-            case '5':
-                return { 31, 16, 16, 30, 1, 1, 30 };
-            case '6':
-                return { 14, 16, 16, 30, 17, 17, 14 };
-            case '7':
-                return { 31, 1, 2, 4, 8, 8, 8 };
-            case '8':
-                return { 14, 17, 17, 14, 17, 17, 14 };
-            case '9':
-                return { 14, 17, 17, 15, 1, 1, 14 };
-            case '.':
-                return { 0, 0, 0, 0, 0, 12, 12 };
-            case '-':
-                return { 0, 0, 0, 31, 0, 0, 0 };
-            case '_':
-                return { 0, 0, 0, 0, 0, 0, 31 };
-            case '/':
-                return { 1, 2, 2, 4, 8, 8, 16 };
-            case '\\':
-                return { 16, 8, 8, 4, 2, 2, 1 };
-            case ':':
-                return { 0, 12, 12, 0, 12, 12, 0 };
-            case '%':
-                return { 17, 2, 4, 8, 16, 17, 0 };
-            case ' ':
-                return {};
-            default:
-                return { 14, 17, 1, 2, 4, 0, 4 };
+            constexpr std::size_t kMaximumCharacters{ 56 };
+            std::wstring name = path.filename().wstring();
+            if (name.size() > kMaximumCharacters) {
+                name.resize(kMaximumCharacters - 1);
+                name.push_back(L'\u2026');
             }
+            return name;
         }
 
-        void OverlayRectangle(VideoFrame& frame, int left, int top, int right,
-                              int bottom, const std::uint8_t blue,
-                              const std::uint8_t green, const std::uint8_t red,
-                              const std::uint8_t alpha)
-        {
-            left = std::clamp(left, 0, static_cast<int>(frame.width));
-            right = std::clamp(right, 0, static_cast<int>(frame.width));
-            top = std::clamp(top, 0, static_cast<int>(frame.height));
-            bottom = std::clamp(bottom, 0, static_cast<int>(frame.height));
-            for (int y = top; y < bottom; ++y) {
-                for (int x = left; x < right; ++x) {
-                    auto* pixel =
-                        frame.pixels.data() +
-                        (static_cast<std::size_t>(y) * frame.width + x) * 4;
-                    pixel[0] = blue;
-                    pixel[1] = green;
-                    pixel[2] = red;
-                    pixel[3] = alpha;
-                }
-            }
-        }
-
-        void OverlayText(VideoFrame& frame, const int left, const int top,
-                         const std::string_view text, const int scale)
-        {
-            int x = left;
-            for (const char character : text) {
-                const auto glyph = Glyph(character);
-                for (int row = 0; row < 7; ++row) {
-                    for (int column = 0; column < 5; ++column) {
-                        if ((glyph[row] & (1U << (4 - column))) != 0) {
-                            OverlayRectangle(
-                                frame, x + column * scale, top + row * scale,
-                                x + (column + 1) * scale,
-                                top + (row + 1) * scale, 210, 255, 210, 255);
-                        }
-                    }
-                }
-                x += 6 * scale;
-                if (x >= static_cast<int>(frame.width) - 6 * scale) {
-                    break;
-                }
-            }
-        }
-
-        VideoFrame BuildHelpOverlay(const std::uint32_t outputWidth)
+        VideoFrame BuildHelpOverlay(const std::uint32_t contentWidth,
+                                    const std::uint32_t contentHeight)
         {
             std::filesystem::path selection;
+            std::wstring notice;
             {
                 std::scoped_lock lock(selectionMutex);
                 selection = currentSelection;
+                notice = currentNotice;
             }
-            const std::string status =
-                mainMenuStopped.load(std::memory_order_acquire)
-                    ? "PLAYBACK STOPPED"
-                    : std::format("NOW PLAYING: {}",
-                                  selection.filename().string());
-            std::vector<std::string> lines{
-                status,
-                std::format("{}  NEW RANDOM VIDEO",
-                            VirtualKeyName(Config::MainMenuNextKey())),
-                std::format("{}  STOP VIDEO",
-                            VirtualKeyName(Config::MainMenuStopKey())),
-                std::format("{} / {}  VOLUME",
-                            VirtualKeyName(Config::MainMenuVolumeUpKey()),
-                            VirtualKeyName(Config::MainMenuVolumeDownKey())),
-                std::format("VOLUME: {:.0f}%",
-                            VideoPlayer::GetSingleton().Volume() * 100.0F)
-            };
-            lines.push_back(
-                std::format("{}  NEXT SOUNDTRACK",
-                            VirtualKeyName(Config::MainMenuNextAudioKey())));
-            lines.push_back(std::format(
-                "{}  AUDIO: {}",
+
+            std::wstring text;
+            if (!notice.empty()) {
+                text += notice + L"\n";
+            }
+            text += mainMenuStopped.load(std::memory_order_acquire)
+                        ? std::wstring(L"PLAYBACK STOPPED")
+                        : std::format(L"NOW PLAYING: {}",
+                                      DisplayName(selection));
+            auto& player = VideoPlayer::GetSingleton();
+            text += std::format(
+                L"\n{}  NEW RANDOM VIDEO"
+                L"\n{}  STOP VIDEO"
+                L"\n{} / {}  VOLUME"
+                L"\nVOLUME: {:.0f}%"
+                L"\n{}  NEXT SOUNDTRACK"
+                L"\n{}  AUDIO: {}",
+                VirtualKeyName(Config::MainMenuNextKey()),
+                VirtualKeyName(Config::MainMenuStopKey()),
+                VirtualKeyName(Config::MainMenuVolumeUpKey()),
+                VirtualKeyName(Config::MainMenuVolumeDownKey()),
+                player.Volume() * 100.0F,
+                VirtualKeyName(Config::MainMenuNextAudioKey()),
                 VirtualKeyName(Config::MainMenuToggleOriginalAudioKey()),
-                VideoPlayer::GetSingleton().OriginalAudioAudible()
-                    ? "VIDEO"
-                    : "DEDICATED"));
-            const int scale = outputWidth >= 1600 ? 3 : 2;
-            std::size_t maximumCharacters = 0;
-            for (const auto& line : lines) {
-                maximumCharacters = std::max(maximumCharacters, line.size());
-            }
+                player.OriginalAudioAudible() ? L"VIDEO" : L"DEDICATED");
+
+            const int fontPixels = std::clamp(
+                static_cast<int>(contentHeight / 48U), 14, 64);
+            const HelpCard::Bitmap card =
+                HelpCard::Render(text, contentWidth * 3U / 4U, fontPixels);
             VideoFrame frame{};
-            frame.width = std::min(
-                outputWidth > 48 ? outputWidth - 48 : outputWidth,
-                static_cast<std::uint32_t>(maximumCharacters * 6 * scale + 36));
-            frame.height = static_cast<std::uint32_t>(
-                28 + lines.size() * (7 * scale + 10));
-            frame.rowPitch = frame.width * 4;
-            frame.pixels.assign(
-                static_cast<std::size_t>(frame.rowPitch) * frame.height, 0);
-            OverlayRectangle(frame, 0, 0, static_cast<int>(frame.width),
-                             static_cast<int>(frame.height), 0, 0, 0, 255);
-            int y = 14;
-            for (const auto& line : lines) {
-                OverlayText(frame, 18, y, line, scale);
-                y += 7 * scale + 10;
+            if (card.pixels.empty() || card.width == 0 || card.height == 0) {
+                return frame;
             }
+            frame.width = card.width;
+            frame.height = card.height;
+            frame.rowPitch = card.width * 4;
+            frame.pixels.resize(card.pixels.size() * sizeof(std::uint32_t));
+            std::memcpy(frame.pixels.data(), card.pixels.data(),
+                        frame.pixels.size());
             return frame;
         }
 
@@ -413,16 +310,7 @@ namespace BinkHook
             if (IsBinkVideo(*selected)) {
                 candidates.push_back(*selected);
             }
-            auto directory = Config::MainMenuDirectory();
-            auto videos = MainMenuMedia::ScanVideos(
-                directory, Config::RecursiveMediaScan(), true);
-            if (videos.empty() &&
-                directory != std::filesystem::path("Data/MainMenuVideos")) {
-                videos = MainMenuMedia::ScanVideos(
-                    "Data/MainMenuVideos", Config::RecursiveMediaScan(),
-                    true);
-            }
-            for (const auto& video : videos) {
+            for (const auto& video : ScanMainMenuCandidates(true)) {
                 if (IsBinkVideo(video) &&
                     !std::ranges::contains(candidates, video)) {
                     candidates.push_back(video);
@@ -430,6 +318,16 @@ namespace BinkHook
             }
 
             for (const auto& candidate : candidates) {
+                // Judge the aspect from the file header first, so only a file
+                // that can actually serve as the carrier is opened with Bink.
+                // A file whose header cannot be read is still opened normally.
+                if (const auto header = MainMenuMedia::ReadBinkHeader(candidate);
+                    header &&
+                    !VideoLayout::IsCarrierAspectMatch(
+                        header->width, header->height, client.width,
+                        client.height)) {
+                    continue;
+                }
                 const std::string path = Utf8Path(candidate);
                 void* handle = originalOpen(path.c_str(), flags);
                 if (!handle) {
@@ -452,7 +350,7 @@ namespace BinkHook
         std::int32_t ScaledBinkVolume(const std::int32_t sourceVolume) noexcept
         {
             const double multiplier = std::clamp(
-                static_cast<double>(VideoPlayer::GetSingleton().Volume()), 0.0,
+                static_cast<double>(VideoPlayer::GetSingleton().Gain()), 0.0,
                 2.0);
             const double scaled =
                 static_cast<double>(sourceVolume) * multiplier;
@@ -596,7 +494,8 @@ namespace BinkHook
             }
         }
 
-        bool ActivateSelection(const std::filesystem::path& selection)
+        bool ActivateSelection(const std::filesystem::path& selection,
+                               std::string* failureReason = nullptr)
         {
             void* owner = mainMenuBink.load(std::memory_order_acquire);
             if (!owner) {
@@ -604,7 +503,7 @@ namespace BinkHook
             }
 
             auto& player = VideoPlayer::GetSingleton();
-            player.OnNativeVideoClosed();
+            player.Stop();
             player.StopOverrideAudio();
             pendingOverrideAudioStart.store(false, std::memory_order_release);
             {
@@ -642,6 +541,11 @@ namespace BinkHook
                     spdlog::warn(
                         "Could not open selected BK2 as an MMVP overlay: {}",
                         path);
+                    if (failureReason) {
+                        *failureReason =
+                            "Bink could not open this BK2 file (it may be "
+                            "corrupt or use an unsupported Bink version)";
+                    }
                     return false;
                 }
 
@@ -654,6 +558,10 @@ namespace BinkHook
                         "count {}: {}",
                         header->numberOfTracks, path);
                     originalClose(selectedBink);
+                    if (failureReason) {
+                        *failureReason =
+                            "the BK2 reports an invalid audio-track count";
+                    }
                     return false;
                 }
                 if (!overrideAudio && header->numberOfTracks == 0) {
@@ -706,7 +614,7 @@ namespace BinkHook
                     replaced = DetachSecondaryBinkLocked(owner);
                 }
                 CloseDetachedBink(replaced);
-                player.OnNativeVideoOpened(
+                player.Start(
                     mainMenuWidth.load(std::memory_order_acquire),
                     mainMenuHeight.load(std::memory_order_acquire),
                     CurrentContentRect(
@@ -744,13 +652,14 @@ namespace BinkHook
                 detached = DetachSecondaryBinkLocked(owner);
             }
             CloseDetachedBink(detached);
-            VideoPlayer::GetSingleton().OnNativeVideoClosed();
+            VideoPlayer::GetSingleton().Stop();
             VideoPlayer::GetSingleton().StopOverrideAudio();
             pendingOverrideAudioStart.store(false, std::memory_order_release);
             {
                 std::scoped_lock lock(selectionMutex);
                 pendingOverrideAudio.reset();
             }
+            heldFrame.store({}, std::memory_order_release);
             mainMenuStopped.store(true, std::memory_order_release);
             replaceMainMenuVideo.store(true, std::memory_order_release);
             ShowHelp(Config::MainMenuHelpMilliseconds());
@@ -800,6 +709,272 @@ namespace BinkHook
             player.SetOriginalAudioAudible(true);
             ApplySelectedBinkAudioState();
             spdlog::info("Restored the selected video's original audio");
+        }
+
+        // ---- Unplayable videos ------------------------------------------
+
+        std::wstring Widen(const std::string_view text)
+        {
+            if (text.empty()) {
+                return {};
+            }
+            const int length = MultiByteToWideChar(
+                CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                nullptr, 0);
+            if (length <= 0) {
+                return {};
+            }
+            std::wstring result(static_cast<std::size_t>(length), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                static_cast<int>(text.size()), result.data(),
+                                length);
+            return result;
+        }
+
+        void SetNotice(std::wstring notice)
+        {
+            const bool visible = !notice.empty();
+            {
+                std::scoped_lock lock(selectionMutex);
+                currentNotice = std::move(notice);
+            }
+            if (visible && Config::MainMenuHelpMilliseconds() != 0) {
+                // Long enough to read; the card also refreshes its contents.
+                ShowHelp(std::max(Config::MainMenuHelpMilliseconds(), 8000U));
+            } else {
+                helpRevision.fetch_add(1, std::memory_order_release);
+            }
+        }
+
+        struct SkipInfo
+        {
+            std::filesystem::path path;
+            std::string reason;
+            bool any{ false };
+        };
+
+        std::wstring SkippedNotice(const SkipInfo& skip, const bool nothingLeft)
+        {
+            constexpr std::size_t kMaximumReasonCharacters{ 90 };
+            std::wstring reason = Widen(skip.reason);
+            if (reason.size() > kMaximumReasonCharacters) {
+                reason.resize(kMaximumReasonCharacters - 1);
+                reason.push_back(L'\u2026');
+            }
+            return std::format(
+                L"{}\nUNSUPPORTED VIDEO: {}\nREASON: {}",
+                nothingLeft ? L"NO PLAYABLE VIDEO REMAINS"
+                            : L"SKIPPED AN UNSUPPORTED VIDEO",
+                DisplayName(skip.path), reason);
+        }
+
+        void MarkFailed(const std::filesystem::path& path,
+                        const std::string& reason)
+        {
+            {
+                std::scoped_lock lock(selectionMutex);
+                if (!std::ranges::contains(failedSelections, path)) {
+                    failedSelections.push_back(path);
+                }
+            }
+            spdlog::warn("Skipping unsupported main-menu video {}: {}",
+                         Utf8Path(path), reason);
+        }
+
+        // Activates `candidate`, or the next video that works if it cannot be
+        // played. Videos that fail are remembered so they are never retried,
+        // and `skip` reports the last one so it can be explained on screen.
+        // Callers hold activationMutex.
+        bool ActivateFirstPlayable(std::optional<std::filesystem::path> candidate,
+                                   SkipInfo& skip)
+        {
+            for (int attempt = 0; candidate && attempt < 256; ++attempt) {
+                std::string reason;
+                if (ActivateSelection(*candidate, &reason)) {
+                    if (skip.any) {
+                        SetNotice(SkippedNotice(skip, false));
+                    }
+                    return true;
+                }
+                MarkFailed(*candidate, reason);
+                skip = { *candidate, std::move(reason), true };
+                candidate = SelectMainMenuVideo(true);
+            }
+            return false;
+        }
+
+        // The decoder reported that the current video cannot be played (for
+        // example an unsupported codec). Explain why and move on.
+        void HandleDecodeFailure()
+        {
+            failureCommandQueued.store(false, std::memory_order_release);
+            auto& player = VideoPlayer::GetSingleton();
+            if (!mainMenuBink.load(std::memory_order_acquire) ||
+                mainMenuStopped.load(std::memory_order_acquire) ||
+                player.GetState() != VideoPlayer::State::Failed) {
+                return;
+            }
+
+            SkipInfo skip;
+            skip.any = true;
+            skip.reason = "playback failed";
+            {
+                std::scoped_lock lock(selectionMutex);
+                skip.path = currentSelection;
+            }
+            if (const auto failure = player.GetFailure()) {
+                skip.path = failure->path;
+                skip.reason = failure->reason;
+            }
+            MarkFailed(skip.path, skip.reason);
+            if (!ActivateFirstPlayable(SelectMainMenuVideo(true), skip)) {
+                StopActiveSelection();
+                SetNotice(SkippedNotice(skip, true));
+                spdlog::warn("No playable main-menu media remains; the "
+                             "carrier will be covered with a black frame");
+            }
+        }
+
+        // ---- Hotkey commands ---------------------------------------------
+        // Window messages arrive on the game's own thread, so they only queue
+        // a command. Probing files and opening Bink handles happens here.
+
+        enum class Command
+        {
+            kNextVideo,
+            kStop,
+            kNextSoundtrack,
+            kToggleAudio,
+            kDecodeFailed,
+        };
+
+        std::mutex commandMutex;
+        std::condition_variable_any commandCondition;
+        std::deque<Command> commandQueue;
+        std::jthread controllerThread;
+
+        void EnqueueCommand(const Command command)
+        {
+            {
+                std::scoped_lock lock(commandMutex);
+                // Mashing a key should not build a backlog of identical work.
+                if (!commandQueue.empty() && commandQueue.back() == command) {
+                    return;
+                }
+                if (commandQueue.size() >= 8) {
+                    return;
+                }
+                commandQueue.push_back(command);
+            }
+            commandCondition.notify_one();
+        }
+
+        void ClearCommands()
+        {
+            std::scoped_lock lock(commandMutex);
+            commandQueue.clear();
+            failureCommandQueued.store(false, std::memory_order_release);
+        }
+
+        void RunCommand(const Command command)
+        {
+            std::scoped_lock activation(activationMutex);
+            if (!mainMenuBink.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto& player = VideoPlayer::GetSingleton();
+            const bool helpEnabled = Config::MainMenuHelpMilliseconds() != 0;
+
+            switch (command) {
+            case Command::kNextVideo: {
+                SetNotice({});
+                SkipInfo skip;
+                const auto selected = SelectMainMenuVideo(true);
+                if (!selected) {
+                    spdlog::warn(
+                        "The next-video hotkey found no playable main-menu "
+                        "media");
+                } else if (ActivateFirstPlayable(selected, skip)) {
+                    std::filesystem::path current;
+                    {
+                        std::scoped_lock lock(selectionMutex);
+                        current = currentSelection;
+                    }
+                    spdlog::info("Main-menu next hotkey selected {}",
+                                 Utf8Path(current));
+                } else {
+                    StopActiveSelection();
+                    if (skip.any) {
+                        SetNotice(SkippedNotice(skip, true));
+                    }
+                    spdlog::warn("The next-video hotkey found no playable "
+                                 "main-menu media");
+                }
+                break;
+            }
+            case Command::kStop:
+                SetNotice({});
+                StopActiveSelection();
+                spdlog::info("Main-menu playback stopped by hotkey");
+                break;
+            case Command::kNextSoundtrack:
+                if (!mainMenuStopped.load(std::memory_order_acquire)) {
+                    if (!StartNextDedicatedAudio()) {
+                        spdlog::warn(
+                            "The next-soundtrack hotkey found no supported "
+                            "audio sources");
+                    }
+                    if (helpEnabled) {
+                        ShowHelp(3000);
+                    }
+                }
+                break;
+            case Command::kToggleAudio:
+                if (!mainMenuStopped.load(std::memory_order_acquire)) {
+                    if (player.OriginalAudioPreferred()) {
+                        if (!StartNextDedicatedAudio()) {
+                            spdlog::warn(
+                                "Cannot switch to dedicated audio because the "
+                                "audio library is empty");
+                        }
+                    } else {
+                        RestoreOriginalVideoAudio();
+                    }
+                    if (helpEnabled) {
+                        ShowHelp(3000);
+                    }
+                }
+                break;
+            case Command::kDecodeFailed:
+                HandleDecodeFailure();
+                break;
+            }
+        }
+
+        void ControllerLoop(std::stop_token stopToken)
+        {
+            while (true) {
+                Command command{};
+                {
+                    std::unique_lock lock(commandMutex);
+                    commandCondition.wait(lock, stopToken, [] {
+                        return !commandQueue.empty();
+                    });
+                    if (stopToken.stop_requested()) {
+                        return;
+                    }
+                    command = commandQueue.front();
+                    commandQueue.pop_front();
+                }
+                // An exception must never unwind out of this thread.
+                try {
+                    RunCommand(command);
+                } catch (const std::exception& error) {
+                    spdlog::error("Main-menu command failed: {}", error.what());
+                } catch (...) {
+                    spdlog::error("Main-menu command failed unexpectedly");
+                }
+            }
         }
 
         void CaptureActiveBinkFrameLocked(void* handle)
@@ -1030,12 +1205,22 @@ namespace BinkHook
                              "opening the main-menu Bink");
             }
             if (isMainMenuVideo) {
+                {
+                    std::scoped_lock lock(selectionMutex);
+                    failedSelections.clear();
+                    currentNotice.clear();
+                }
+                ClearCommands();
+                heldFrame.store({}, std::memory_order_release);
+                copyCallCount.store(0, std::memory_order_relaxed);
+                distinctFrameCount.store(0, std::memory_order_relaxed);
+                lastCopiedSerial.store(0, std::memory_order_relaxed);
                 EngineSettings::BeginMainMenu();
                 // The native window is the only version-independent display
                 // signal available to this minimal F4SE plugin. Initialize
                 // its cached client size before choosing the presentation
                 // layout. Failure simply retains the carrier's aspect.
-                InputRouter::Install();
+                InputRouter::Install(HandleWindowMessage, L"Fallout4");
                 client = InputRouter::GetClientSize();
                 selected = SelectMainMenuVideo(true);
             }
@@ -1102,7 +1287,7 @@ namespace BinkHook
             replaceMainMenuVideo.store(true, std::memory_order_release);
             loggedCopyCalls.store(0, std::memory_order_relaxed);
             loggedUnsupportedSurface.store(false, std::memory_order_relaxed);
-            InputRouter::Install();
+            InputRouter::Install(HandleWindowMessage, L"Fallout4");
             spdlog::info("Opened stable main-menu Bink carrier {} "
                          "({}x{}, flags {:08X}){}",
                          handle, width, height, flags,
@@ -1120,18 +1305,18 @@ namespace BinkHook
                     content.width, content.height);
             }
 
-            if (!selected || !ActivateSelection(*selected)) {
-                if (selected) {
-                    spdlog::warn(
-                        "Could not activate initial main-menu selection {}; "
-                        "trying an ordinary decoded video",
-                        Utf8Path(*selected));
-                }
-                const auto fallback = SelectMainMenuVideo(false);
-                if (!fallback || !ActivateSelection(*fallback)) {
+            // The first selection runs under the activation lock so that a
+            // hotkey command cannot interleave with it.
+            {
+                std::scoped_lock activation(activationMutex);
+                SkipInfo skip;
+                if (!selected || !ActivateFirstPlayable(selected, skip)) {
                     SetCurrentSelection(
                         selected.value_or(std::filesystem::path(name)));
                     StopActiveSelection();
+                    if (skip.any) {
+                        SetNotice(SkippedNotice(skip, true));
+                    }
                     spdlog::warn(
                         "No playable main-menu media was available; "
                         "the carrier will be covered with a black frame");
@@ -1142,36 +1327,58 @@ namespace BinkHook
 
         void __stdcall HookedClose(void* handle)
         {
-            void* expected = handle;
-            if (mainMenuBink.compare_exchange_strong(
-                    expected, nullptr, std::memory_order_acq_rel)) {
-                void* detached = nullptr;
-                {
-                    std::scoped_lock lock(activeBinkMutex);
-                    detached = DetachSecondaryBinkLocked(handle);
-                    activeBink = nullptr;
-                    carrierTrackVolumes.clear();
-                    loggedTrackVolumeLimit = false;
+            if (handle != mainMenuBink.load(std::memory_order_acquire)) {
+                originalClose(handle);
+                return;
+            }
+
+            {
+                // Wait for any activation in progress before tearing down.
+                std::scoped_lock activation(activationMutex);
+                void* expected = handle;
+                if (mainMenuBink.compare_exchange_strong(
+                        expected, nullptr, std::memory_order_acq_rel)) {
+                    void* detached = nullptr;
+                    {
+                        std::scoped_lock lock(activeBinkMutex);
+                        detached = DetachSecondaryBinkLocked(handle);
+                        activeBink = nullptr;
+                        carrierTrackVolumes.clear();
+                        loggedTrackVolumeLimit = false;
+                    }
+                    CloseDetachedBink(detached);
+                    mainMenuOpenFlags = 0;
+                    mainMenuWidth.store(0, std::memory_order_release);
+                    mainMenuHeight.store(0, std::memory_order_release);
+                    presentationWidth.store(0, std::memory_order_release);
+                    presentationHeight.store(0, std::memory_order_release);
+                    replaceMainMenuVideo.store(false,
+                                               std::memory_order_release);
+                    mainMenuStopped.store(false, std::memory_order_release);
+                    pendingOverrideAudioStart.store(false,
+                                                    std::memory_order_release);
+                    {
+                        std::scoped_lock lock(selectionMutex);
+                        pendingOverrideAudio.reset();
+                        currentSelection.clear();
+                        currentNotice.clear();
+                        failedSelections.clear();
+                    }
+                    ClearCommands();
+                    heldFrame.store({}, std::memory_order_release);
+                    VideoPlayer::GetSingleton().Stop();
+                    VideoPlayer::GetSingleton().StopOverrideAudio();
+                    VideoPlayer::ReleaseAudioEngine();
+                    EngineSettings::EndMainMenu();
+                    // How often the game asks for pixels versus how many
+                    // different pictures there were. A large gap would mean
+                    // repeated copies of an unchanged frame could be skipped.
+                    spdlog::info(
+                        "Released native main-menu Bink handle after {} "
+                        "copy calls covering {} distinct video frames",
+                        copyCallCount.load(std::memory_order_relaxed),
+                        distinctFrameCount.load(std::memory_order_relaxed));
                 }
-                CloseDetachedBink(detached);
-                mainMenuOpenFlags = 0;
-                mainMenuWidth.store(0, std::memory_order_release);
-                mainMenuHeight.store(0, std::memory_order_release);
-                presentationWidth.store(0, std::memory_order_release);
-                presentationHeight.store(0, std::memory_order_release);
-                replaceMainMenuVideo.store(false, std::memory_order_release);
-                mainMenuStopped.store(false, std::memory_order_release);
-                pendingOverrideAudioStart.store(false,
-                                                std::memory_order_release);
-                {
-                    std::scoped_lock lock(selectionMutex);
-                    pendingOverrideAudio.reset();
-                    currentSelection.clear();
-                }
-                VideoPlayer::GetSingleton().OnNativeVideoClosed();
-                VideoPlayer::GetSingleton().StopOverrideAudio();
-                EngineSettings::EndMainMenu();
-                spdlog::info("Released native main-menu Bink handle");
             }
             originalClose(handle);
         }
@@ -1234,6 +1441,7 @@ namespace BinkHook
             static std::mutex overlayMutex;
             static std::uint64_t cachedRevision = 0;
             static std::uint32_t cachedContentWidth = 0;
+            static std::uint32_t cachedContentHeight = 0;
             static bool cachedAudioAudible = false;
             static VideoFrame overlay;
             std::scoped_lock lock(overlayMutex);
@@ -1242,10 +1450,12 @@ namespace BinkHook
                 VideoPlayer::GetSingleton().OriginalAudioAudible();
             if (cachedRevision != revision ||
                 cachedContentWidth != content.width ||
+                cachedContentHeight != content.height ||
                 cachedAudioAudible != audioAudible) {
-                overlay = BuildHelpOverlay(content.width);
+                overlay = BuildHelpOverlay(content.width, content.height);
                 cachedRevision = revision;
                 cachedContentWidth = content.width;
+                cachedContentHeight = content.height;
                 cachedAudioAudible = audioAudible;
             }
             if (overlay.pixels.empty()) {
@@ -1315,19 +1525,41 @@ namespace BinkHook
                         sourceWidth, sourceHeight, flags & kSurfaceMask, flags);
                 }
 
-                const auto frame =
+                auto& player = VideoPlayer::GetSingleton();
+                const bool stopped =
+                    mainMenuStopped.load(std::memory_order_acquire);
+                auto frame =
                     selectedBink
                         ? activeBinkFrame.load(std::memory_order_acquire)
-                        : VideoPlayer::GetSingleton().GetLatestFrame();
+                        : player.GetLatestFrame();
+                if (frame) {
+                    copyCallCount.fetch_add(1, std::memory_order_relaxed);
+                    if (frame->serial != lastCopiedSerial.exchange(
+                                             frame->serial,
+                                             std::memory_order_relaxed)) {
+                        distinctFrameCount.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                    if (heldFrame.load(std::memory_order_acquire) != frame) {
+                        heldFrame.store(frame, std::memory_order_release);
+                    }
+                } else if (!stopped) {
+                    // Between videos keep showing the previous picture.
+                    frame = heldFrame.load(std::memory_order_acquire);
+                }
+                if (!selectedBink && !stopped &&
+                    player.GetState() == VideoPlayer::State::Failed &&
+                    !failureCommandQueued.exchange(
+                        true, std::memory_order_acq_rel)) {
+                    EnqueueCommand(Command::kDecodeFailed);
+                }
                 static const VideoFrame blackFrame{ .pixels = { 0, 0, 0, 255 },
                                                     .width = 1,
                                                     .height = 1,
                                                     .rowPitch = 4,
                                                     .serial = 0 };
                 CopyVideoPixels(
-                    frame && !mainMenuStopped.load(std::memory_order_acquire)
-                        ? *frame
-                        : blackFrame,
+                    frame && !stopped ? *frame : blackFrame,
                     destination, destinationPitch, destinationHeight,
                     destinationX, destinationY, sourceX, sourceY, sourceWidth,
                     sourceHeight, flags);
@@ -1416,64 +1648,29 @@ namespace BinkHook
         const bool repeated = (lParam & (1LL << 30)) != 0;
         auto& player = VideoPlayer::GetSingleton();
 
+        // Everything that opens files or changes the playing video runs on the
+        // command thread, so a key press never stalls the game's window.
+        const auto queue = [&](const Command command) {
+            if (!repeated) {
+                EnqueueCommand(command);
+            }
+            return true;
+        };
         if (Config::MainMenuNextKey() != 0 &&
             key == Config::MainMenuNextKey()) {
-            if (!repeated) {
-                const auto selected = SelectMainMenuVideo(true);
-                if (!selected) {
-                    spdlog::warn(
-                        "The next-video hotkey found no main-menu media");
-                } else if (ActivateSelection(*selected)) {
-                    spdlog::info("Main-menu next hotkey selected {}",
-                                 Utf8Path(*selected));
-                } else {
-                    spdlog::warn("The next-video hotkey could not activate {}",
-                                 Utf8Path(*selected));
-                }
-            }
-            return true;
+            return queue(Command::kNextVideo);
         }
-
         if (Config::MainMenuStopKey() != 0 &&
             key == Config::MainMenuStopKey()) {
-            if (!repeated) {
-                StopActiveSelection();
-                spdlog::info("Main-menu playback stopped by hotkey");
-            }
-            return true;
+            return queue(Command::kStop);
         }
-
         if (Config::MainMenuNextAudioKey() != 0 &&
             key == Config::MainMenuNextAudioKey()) {
-            if (!repeated && !mainMenuStopped.load(std::memory_order_acquire)) {
-                if (!StartNextDedicatedAudio()) {
-                    spdlog::warn(
-                        "The next-soundtrack hotkey found no supported "
-                        "audio sources");
-                }
-                if (Config::MainMenuHelpMilliseconds() != 0) {
-                    ShowHelp(3000);
-                }
-            }
-            return true;
+            return queue(Command::kNextSoundtrack);
         }
-
         if (Config::MainMenuToggleOriginalAudioKey() != 0 &&
             key == Config::MainMenuToggleOriginalAudioKey()) {
-            if (!repeated && !mainMenuStopped.load(std::memory_order_acquire)) {
-                if (player.OriginalAudioPreferred()) {
-                    if (!StartNextDedicatedAudio()) {
-                        spdlog::warn("Cannot switch to dedicated audio because "
-                                     "the audio library is empty");
-                    }
-                } else {
-                    RestoreOriginalVideoAudio();
-                }
-                if (Config::MainMenuHelpMilliseconds() != 0) {
-                    ShowHelp(3000);
-                }
-            }
-            return true;
+            return queue(Command::kToggleAudio);
         }
 
         if (Config::MainMenuVolumeUpKey() != 0 &&
@@ -1515,6 +1712,9 @@ namespace BinkHook
         hookTargets.fill(nullptr);
         hookCreated.fill(false);
         hookEnabled.fill(false);
+        if (!controllerThread.joinable()) {
+            controllerThread = std::jthread(ControllerLoop);
+        }
 
         const MH_STATUS initializeResult = MH_Initialize();
         const bool ownsMinHook = initializeResult == MH_OK;

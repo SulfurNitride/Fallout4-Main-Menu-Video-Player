@@ -4,7 +4,7 @@
   "description": "Scaling, colorspace conversion, and dithering library",
   "homepage": "https://github.com/sekrit-twc/zimg",
   "license": "WTFPL",
-  "supports": "x64 & windows",
+  "supports": "(x86 | x64) & windows",
   "dependencies": [
     {
       "name": "vcpkg-cmake",

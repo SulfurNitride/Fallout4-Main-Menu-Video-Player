@@ -13,6 +13,7 @@ namespace InputRouter
         bool available{ false };
     };
 
-    bool Install();
+    using MessageHandler = bool (*)(UINT, WPARAM, LPARAM);
+    bool Install(MessageHandler handler, const wchar_t* windowClass);
     [[nodiscard]] ClientSizeSnapshot GetClientSize() noexcept;
 }

@@ -8,9 +8,15 @@ namespace Config
     [[nodiscard]] bool EnableNativeMainMenuBink() noexcept;
     [[nodiscard]] bool KeepPlayingWhenBorderless() noexcept;
     [[nodiscard]] bool MuteVanillaMenuMusic() noexcept;
+    // Skyrim only: false keeps the game's own menu music and plays video silently.
+    [[nodiscard]] bool PlayVideoAudio() noexcept;
     [[nodiscard]] bool RecursiveMediaScan() noexcept;
+    // Skyrim only: attempt Skyrim AE releases newer than the tested list.
+    [[nodiscard]] bool AllowUnlistedRuntimes() noexcept;
     [[nodiscard]] bool MatchWindowAspect() noexcept;
     [[nodiscard]] ScalingAlgorithm ScalerAlgorithm() noexcept;
+    // Convert HDR (PQ/HLG) video to SDR. Fallout's menu surface is SDR only.
+    [[nodiscard]] bool HdrToneMapping() noexcept;
     [[nodiscard]] std::filesystem::path MainMenuDirectory();
     [[nodiscard]] std::filesystem::path MainMenuAudioDirectory();
     [[nodiscard]] std::uint32_t MainMenuHelpMilliseconds() noexcept;

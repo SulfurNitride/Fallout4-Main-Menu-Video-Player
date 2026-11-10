@@ -2,6 +2,7 @@
 
 #include "ScalingAlgorithm.h"
 
+#include <initializer_list>
 #include <string>
 
 struct AVFilterContext;
@@ -21,12 +22,20 @@ namespace VideoScaling
 
         void Reset() noexcept;
 
+        // `toneMapHdr`: convert PQ/HLG sources to SDR. Fallout's menu surface
+        // is 8-bit SDR, so untreated HDR video looks dim and washed out.
         [[nodiscard]] bool Scale(AVFrame* source,
                                  AVFrame* destination,
-                                 ScalingAlgorithm requested);
+                                 ScalingAlgorithm requested,
+                                 bool toneMapHdr = true);
         [[nodiscard]] ScalingAlgorithm ActiveAlgorithm() const noexcept;
         [[nodiscard]] bool UsedDirectCopy() const noexcept;
         [[nodiscard]] bool FellBackToBicubic() const noexcept;
+        // The current source is HDR and is being tone mapped to SDR.
+        [[nodiscard]] bool ToneMappingHdr() const noexcept;
+        // The source is HDR but tone mapping could not be set up, so it is
+        // being shown unconverted.
+        [[nodiscard]] bool HdrToneMapUnavailable() const noexcept;
         [[nodiscard]] const std::string& LastError() const noexcept;
 
       private:
@@ -43,17 +52,26 @@ namespace VideoScaling
             int outputHeight{ 0 };
             int outputFormat{ -1 };
             ScalingAlgorithm requested{ ScalingAlgorithm::Bicubic };
+            bool toneMapHdr{ true };
 
             [[nodiscard]] bool operator==(const Signature&) const = default;
         };
 
         [[nodiscard]] bool Configure(const Signature& signature);
-        [[nodiscard]] bool ConfigureBicubic(const Signature& signature);
+        [[nodiscard]] bool ConfigureSws(const Signature& signature,
+                                        ScalingAlgorithm algorithm);
         [[nodiscard]] bool ConfigureSpline36(const Signature& signature);
-        [[nodiscard]] bool ScaleBicubic(AVFrame* source,
-                                        AVFrame* destination);
-        [[nodiscard]] bool ScaleSpline36(AVFrame* source,
-                                         AVFrame* destination);
+        [[nodiscard]] bool ConfigureHdr(const Signature& signature);
+        // Shared filter-graph construction.
+        [[nodiscard]] bool CreateGraphInput(const Signature& signature);
+        [[nodiscard]] bool AddFilter(::AVFilterContext*& context,
+                                     const char* filterName,
+                                     const char* instanceName,
+                                     const std::string& options);
+        [[nodiscard]] bool FinishGraph(
+            std::initializer_list<::AVFilterContext*> chain);
+        [[nodiscard]] bool ScaleSws(AVFrame* source, AVFrame* destination);
+        [[nodiscard]] bool ScaleGraph(AVFrame* source, AVFrame* destination);
         void ResetBackend() noexcept;
         void SetError(std::string_view operation, int error);
 
@@ -61,6 +79,8 @@ namespace VideoScaling
         bool configured_{ false };
         bool directCopy_{ false };
         bool fellBack_{ false };
+        bool hdrToneMapped_{ false };
+        bool hdrUnavailable_{ false };
         ScalingAlgorithm active_{ ScalingAlgorithm::Bicubic };
         ::SwsContext* sws_{ nullptr };
         ::AVFilterGraph* graph_{ nullptr };

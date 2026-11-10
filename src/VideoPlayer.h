@@ -8,11 +8,22 @@ class VideoPlayer
   public:
     static VideoPlayer& GetSingleton();
 
-    void OnNativeVideoOpened(std::uint32_t width,
+    enum class State { Idle, Starting, Playing, Failed };
+    [[nodiscard]] State GetState() const noexcept;
+
+    // Why the current video cannot be played; set together with State::Failed.
+    struct Failure
+    {
+        std::filesystem::path path;
+        std::string reason;
+    };
+    [[nodiscard]] std::optional<Failure> GetFailure() const;
+
+    void Start(std::uint32_t width,
         std::uint32_t height,
         VideoLayout::OutputRect contentRect,
         std::filesystem::path selectedVideo);
-    void OnNativeVideoClosed();
+    void Stop();
     void StartOverrideAudio(const std::filesystem::path& path);
     void StopOverrideAudio();
     [[nodiscard]] std::optional<std::filesystem::path> PickDedicatedAudio();
@@ -26,8 +37,19 @@ class VideoPlayer
     void SetOriginalAudioAudible(bool enabled) noexcept;
     [[nodiscard]] bool OriginalAudioAudible() const noexcept;
     void AdjustVolume(float delta);
+    // Position of the volume control: 1.0 is the source level, up to 2.0.
     [[nodiscard]] float Volume() const noexcept;
+    // Linear amplitude to apply for a volume position. Quadratic below the
+    // source level so that each key press sounds like a similar step.
+    [[nodiscard]] static constexpr float GainForVolume(float volume) noexcept
+    {
+        volume = volume < 0.0F ? 0.0F : volume > 2.0F ? 2.0F : volume;
+        return volume <= 1.0F ? volume * volume : volume;
+    }
+    [[nodiscard]] float Gain() const noexcept;
     [[nodiscard]] std::shared_ptr<const VideoFrame> GetLatestFrame() const;
+    // Call when the main menu closes so the shared audio engine is released.
+    static void ReleaseAudioEngine();
 
   private:
     struct VideoRequest
@@ -38,6 +60,8 @@ class VideoPlayer
         VideoLayout::OutputRect contentRect;
         std::uint64_t session{ 0 };
     };
+    // Clock shared by one session's video and embedded-audio threads.
+    struct PlaybackTimeline;
 
     VideoPlayer();
     ~VideoPlayer();
@@ -48,33 +72,47 @@ class VideoPlayer
     bool DecodeSession(const VideoRequest& request,
         std::uint64_t session,
         std::stop_token stopToken);
-    [[nodiscard]] bool DecodeAudioSession(const std::filesystem::path& path,
+    // Plays the video's own audio, locked to the video clock and loops.
+    void EmbeddedAudioWorker(const std::filesystem::path& path,
         std::uint64_t session,
-        std::stop_token stopToken,
-        bool overrideAudio);
+        const std::shared_ptr<PlaybackTimeline>& timeline,
+        std::stop_token stopToken);
+    // Plays a dedicated or sidecar soundtrack that loops on its own.
+    [[nodiscard]] bool OverrideAudioSession(const std::filesystem::path& path,
+        std::uint64_t session,
+        std::stop_token stopToken);
     void OverrideAudioWorker(std::stop_token stopToken);
     [[nodiscard]] bool SessionActive(std::uint64_t session) const;
     [[nodiscard]] bool OverrideAudioSessionActive(std::uint64_t session) const;
+    void SetFailure(std::uint64_t session,
+        const std::filesystem::path& path,
+        std::string reason);
+    [[nodiscard]] std::optional<std::filesystem::path> ChooseRandomDecodable(
+        std::vector<std::filesystem::path> sources);
 
     mutable std::mutex wakeMutex_;
     std::condition_variable_any wakeCondition_;
     std::optional<VideoRequest> selectedVideo_;
+    mutable std::mutex failureMutex_;
+    std::optional<Failure> failure_;
     mutable std::mutex overrideAudioMutex_;
     std::condition_variable_any overrideAudioCondition_;
     std::optional<std::filesystem::path> overrideAudioPath_;
     std::mutex audioSelectionMutex_;
     std::filesystem::path previousAudio_;
     std::mt19937_64 audioRandom_;
-    std::jthread worker_;
-    std::jthread overrideAudioWorker_;
     std::atomic<std::uint64_t> session_{ 0 };
     std::atomic<std::uint64_t> overrideAudioSession_{ 0 };
-    std::atomic<bool> nativeVideoActive_{ false };
+    std::atomic<bool> videoActive_{ false };
     std::atomic<bool> overrideAudioActive_{ false };
     std::atomic<bool> originalAudioPreferred_{ true };
     std::atomic<bool> originalAudioAudible_{ true };
     std::atomic<float> volume_{ 1.0F };
+    std::atomic<State> state_{ State::Idle };
     std::atomic<std::shared_ptr<const VideoFrame>> latestFrame_;
     std::array<std::shared_ptr<VideoFrame>, 3> framePool_;
     std::uint64_t nextFrameSerial_{ 1 };
+    // Threads must be constructed after, and joined before, the state they use.
+    std::jthread worker_;
+    std::jthread overrideAudioWorker_;
 };

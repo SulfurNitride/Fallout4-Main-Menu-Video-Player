@@ -6,6 +6,9 @@
 
 namespace
 {
+    constexpr double kTargetQueuedSeconds{ 0.200 };
+    constexpr double kFadeInSeconds{ 0.012 };
+
     class VoiceCallback final : public IXAudio2VoiceCallback
     {
     public:
@@ -35,6 +38,11 @@ namespace
             failed_.store(false, std::memory_order_release);
         }
 
+        std::uint64_t QueuedBytes() const noexcept
+        {
+            return queuedBytes_.load(std::memory_order_acquire);
+        }
+
         std::vector<std::uint8_t>* Own(
             std::vector<std::uint8_t> samples)
         {
@@ -43,6 +51,7 @@ namespace
                     std::move(samples));
             auto* context = buffer.get();
             std::scoped_lock lock(buffersMutex_);
+            queuedBytes_.fetch_add(buffer->size(), std::memory_order_acq_rel);
             buffers_.push_back(std::move(buffer));
             return context;
         }
@@ -56,6 +65,8 @@ namespace
                     return candidate.get() == context;
                 });
             if (buffer != buffers_.end()) {
+                queuedBytes_.fetch_sub((*buffer)->size(),
+                                       std::memory_order_acq_rel);
                 buffers_.erase(buffer);
             }
         }
@@ -64,6 +75,7 @@ namespace
         {
             std::scoped_lock lock(buffersMutex_);
             buffers_.clear();
+            queuedBytes_.store(0, std::memory_order_release);
         }
 
         void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32)
@@ -94,10 +106,63 @@ namespace
     private:
         HANDLE bufferFinished_{ nullptr };
         std::atomic<bool> failed_{ false };
+        std::atomic<std::uint64_t> queuedBytes_{ 0 };
         std::mutex buffersMutex_;
         std::vector<
             std::unique_ptr<std::vector<std::uint8_t>>> buffers_;
     };
+
+    // One XAudio2 engine and mastering voice, shared by every AudioOutput.
+    struct EngineHolder
+    {
+        IXAudio2* engine{ nullptr };
+        IXAudio2MasteringVoice* mastering{ nullptr };
+
+        ~EngineHolder()
+        {
+            if (mastering) {
+                mastering->DestroyVoice();
+            }
+            if (engine) {
+                engine->Release();
+            }
+        }
+    };
+
+    std::mutex engineMutex;
+    std::shared_ptr<EngineHolder> engineKeepAlive;
+    std::weak_ptr<EngineHolder> liveEngine;
+
+    std::shared_ptr<EngineHolder> AcquireEngine()
+    {
+        std::scoped_lock lock(engineMutex);
+        if (auto existing = liveEngine.lock()) {
+            engineKeepAlive = existing;
+            return existing;
+        }
+
+        auto holder = std::make_shared<EngineHolder>();
+        HRESULT result = XAudio2Create(
+            &holder->engine,
+            0,
+            XAUDIO2_DEFAULT_PROCESSOR);
+        if (FAILED(result)) {
+            spdlog::error(
+                "XAudio2Create failed: {:08X}",
+                static_cast<std::uint32_t>(result));
+            return nullptr;
+        }
+        result = holder->engine->CreateMasteringVoice(&holder->mastering);
+        if (FAILED(result)) {
+            spdlog::error(
+                "CreateMasteringVoice failed: {:08X}",
+                static_cast<std::uint32_t>(result));
+            return nullptr;
+        }
+        liveEngine = holder;
+        engineKeepAlive = holder;
+        return holder;
+    }
 }
 
 class AudioOutput::Impl
@@ -106,10 +171,7 @@ public:
     ~Impl()
     {
         Reset();
-        if (engine_) {
-            engine_->Release();
-            engine_ = nullptr;
-        }
+        engine_.reset();
         if (comInitialized_) {
             CoUninitialize();
             comInitialized_ = false;
@@ -135,25 +197,10 @@ public:
             comInitialized_ = SUCCEEDED(comResult);
         }
         if (!engine_) {
-            const HRESULT result = XAudio2Create(
-                &engine_,
-                0,
-                XAUDIO2_DEFAULT_PROCESSOR);
-            if (FAILED(result)) {
-                spdlog::error(
-                    "XAudio2Create failed: {:08X}",
-                    static_cast<std::uint32_t>(result));
+            engine_ = AcquireEngine();
+            if (!engine_) {
                 return false;
             }
-        }
-
-        HRESULT result = engine_->CreateMasteringVoice(&masteringVoice_);
-        if (FAILED(result)) {
-            spdlog::error(
-                "CreateMasteringVoice failed: {:08X}",
-                static_cast<std::uint32_t>(result));
-            Reset();
-            return false;
         }
 
         WAVEFORMATEX format{};
@@ -166,7 +213,7 @@ public:
         format.nAvgBytesPerSec =
             sampleRate * format.nBlockAlign;
 
-        result = engine_->CreateSourceVoice(
+        const HRESULT result = engine_->engine->CreateSourceVoice(
             &sourceVoice_,
             &format,
             0,
@@ -179,12 +226,16 @@ public:
             Reset();
             return false;
         }
+        sampleRate_ = sampleRate;
+        bytesPerFrame_ = format.nBlockAlign;
 
-        result = sourceVoice_->Start();
-        if (FAILED(result)) {
+        // The first buffer is faded in by Submit() so playback never clicks.
+        sourceVoice_->SetVolume(volume_);
+        const HRESULT started = sourceVoice_->Start();
+        if (FAILED(started)) {
             spdlog::error(
                 "Starting the XAudio2 source voice failed: {:08X}",
-                static_cast<std::uint32_t>(result));
+                static_cast<std::uint32_t>(started));
             Reset();
             return false;
         }
@@ -193,28 +244,32 @@ public:
             sampleRate,
             channels);
         paused_.store(false, std::memory_order_release);
-        SetVolume(volume_);
+        fadeInPending_.store(true, std::memory_order_release);
         return true;
     }
 
-    bool Submit(std::vector<std::uint8_t> samples)
+    SubmitResult Submit(
+        std::vector<std::uint8_t> samples,
+        const std::function<bool()>& shouldAbort)
     {
         if (!sourceVoice_ || samples.empty() || callback_.Failed()) {
-            return false;
+            return SubmitResult::Failed;
         }
 
-        XAUDIO2_VOICE_STATE state{};
-        sourceVoice_->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-        while (state.BuffersQueued >= kMaximumQueuedBuffers) {
-            WaitForSingleObject(
-                callback_.BufferFinishedEvent(),
-                25);
+        const auto targetBytes = static_cast<std::uint64_t>(
+            kTargetQueuedSeconds * sampleRate_ * bytesPerFrame_);
+        while (callback_.QueuedBytes() >= targetBytes) {
+            WaitForSingleObject(callback_.BufferFinishedEvent(), 20);
             if (!sourceVoice_ || callback_.Failed()) {
-                return false;
+                return SubmitResult::Failed;
             }
-            sourceVoice_->GetState(
-                &state,
-                XAUDIO2_VOICE_NOSAMPLESPLAYED);
+            if (shouldAbort && shouldAbort()) {
+                return SubmitResult::Aborted;
+            }
+        }
+
+        if (fadeInPending_.exchange(false, std::memory_order_acq_rel)) {
+            ApplyFadeIn(samples);
         }
 
         std::vector<std::uint8_t>* ownedSamples = nullptr;
@@ -222,7 +277,7 @@ public:
             ownedSamples = callback_.Own(std::move(samples));
         } catch (const std::bad_alloc&) {
             spdlog::error("Could not retain an XAudio2 sample buffer");
-            return false;
+            return SubmitResult::Failed;
         }
         XAUDIO2_BUFFER buffer{};
         buffer.AudioBytes =
@@ -235,9 +290,9 @@ public:
             spdlog::error(
                 "SubmitSourceBuffer failed: {:08X}",
                 static_cast<std::uint32_t>(result));
-            return false;
+            return SubmitResult::Failed;
         }
-        return true;
+        return SubmitResult::Queued;
     }
 
     void Pause()
@@ -272,7 +327,7 @@ public:
 
     void SetVolume(const float volume)
     {
-        volume_ = std::clamp(volume, 0.0F, 2.0F);
+        volume_ = std::clamp(volume, 0.0F, 4.0F);
         if (sourceVoice_) {
             const HRESULT result = sourceVoice_->SetVolume(volume_);
             if (FAILED(result)) {
@@ -281,6 +336,49 @@ public:
                     static_cast<std::uint32_t>(result));
             }
         }
+    }
+
+    double QueuedSeconds() const
+    {
+        if (!sampleRate_ || !bytesPerFrame_) {
+            return 0.0;
+        }
+        return static_cast<double>(callback_.QueuedBytes()) /
+               (static_cast<double>(sampleRate_) * bytesPerFrame_);
+    }
+
+    void Flush()
+    {
+        if (!sourceVoice_) {
+            return;
+        }
+        const bool wasPaused = paused_.load(std::memory_order_acquire);
+        // Only a stopped voice gives up the buffer it is currently playing.
+        sourceVoice_->Stop();
+        sourceVoice_->FlushSourceBuffers();
+        // The flushed buffers are returned through OnBufferEnd. Wait briefly so
+        // the queue accounting is accurate before new audio is queued.
+        for (int attempt = 0;
+             attempt < 25 && callback_.QueuedBytes() != 0; ++attempt) {
+            WaitForSingleObject(callback_.BufferFinishedEvent(), 2);
+        }
+        fadeInPending_.store(true, std::memory_order_release);
+        if (!wasPaused) {
+            sourceVoice_->Start();
+        }
+    }
+
+    void FadeOutAndReset()
+    {
+        if (sourceVoice_ && !paused_.load(std::memory_order_acquire)) {
+            constexpr int kSteps{ 4 };
+            for (int step = 1; step <= kSteps; ++step) {
+                sourceVoice_->SetVolume(
+                    volume_ * (1.0F - static_cast<float>(step) / kSteps));
+                Sleep(2);
+            }
+        }
+        Reset();
     }
 
     void Reset()
@@ -294,22 +392,38 @@ public:
         callback_.Clear();
         callback_.ResetFailure();
         paused_.store(false, std::memory_order_release);
-        if (masteringVoice_) {
-            masteringVoice_->DestroyVoice();
-            masteringVoice_ = nullptr;
-        }
     }
 
 private:
-    // Keep latency low enough that a seek can flush stale audio promptly.
-    static constexpr UINT32 kMaximumQueuedBuffers{ 2 };
+    void ApplyFadeIn(std::vector<std::uint8_t>& samples) const
+    {
+        const auto frames = samples.size() / bytesPerFrame_;
+        const auto fadeFrames = std::min<std::size_t>(
+            frames, static_cast<std::size_t>(kFadeInSeconds * sampleRate_));
+        if (fadeFrames == 0 || bytesPerFrame_ % sizeof(std::int16_t) != 0) {
+            return;
+        }
+        const std::size_t channels = bytesPerFrame_ / sizeof(std::int16_t);
+        auto* pcm = reinterpret_cast<std::int16_t*>(samples.data());
+        for (std::size_t frame = 0; frame < fadeFrames; ++frame) {
+            const float gain =
+                static_cast<float>(frame + 1) / static_cast<float>(fadeFrames);
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                auto& sample = pcm[frame * channels + channel];
+                sample = static_cast<std::int16_t>(
+                    static_cast<float>(sample) * gain);
+            }
+        }
+    }
 
-    IXAudio2* engine_{ nullptr };
-    IXAudio2MasteringVoice* masteringVoice_{ nullptr };
+    std::shared_ptr<EngineHolder> engine_;
     IXAudio2SourceVoice* sourceVoice_{ nullptr };
     VoiceCallback callback_;
     bool comInitialized_{ false };
     std::atomic<bool> paused_{ false };
+    std::atomic<bool> fadeInPending_{ false };
+    std::uint32_t sampleRate_{ 0 };
+    std::uint32_t bytesPerFrame_{ 0 };
     float volume_{ 1.0F };
 };
 
@@ -326,9 +440,11 @@ bool AudioOutput::Initialize(
     return implementation_->Initialize(sampleRate, channels);
 }
 
-bool AudioOutput::Submit(std::vector<std::uint8_t> samples)
+AudioOutput::SubmitResult AudioOutput::Submit(
+    std::vector<std::uint8_t> samples,
+    const std::function<bool()>& shouldAbort)
 {
-    return implementation_->Submit(std::move(samples));
+    return implementation_->Submit(std::move(samples), shouldAbort);
 }
 
 void AudioOutput::Pause()
@@ -346,7 +462,28 @@ void AudioOutput::SetVolume(const float volume)
     implementation_->SetVolume(volume);
 }
 
+double AudioOutput::QueuedSeconds() const
+{
+    return implementation_->QueuedSeconds();
+}
+
+void AudioOutput::Flush()
+{
+    implementation_->Flush();
+}
+
+void AudioOutput::FadeOutAndReset()
+{
+    implementation_->FadeOutAndReset();
+}
+
 void AudioOutput::Reset()
 {
     implementation_->Reset();
+}
+
+void AudioOutput::ReleaseSharedEngine()
+{
+    std::scoped_lock lock(engineMutex);
+    engineKeepAlive.reset();
 }

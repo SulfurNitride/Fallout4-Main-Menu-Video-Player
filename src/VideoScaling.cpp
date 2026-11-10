@@ -62,13 +62,20 @@ namespace VideoScaling
         }
     }
 
-    SwsContext* CreateAutoThreadedBicubicScaler(
+    bool IsHdrTransfer(const int colorTransfer) noexcept
+    {
+        return colorTransfer == AVCOL_TRC_SMPTE2084 ||
+               colorTransfer == AVCOL_TRC_ARIB_STD_B67;
+    }
+
+    SwsContext* CreateAutoThreadedScaler(
         const int inputWidth,
         const int inputHeight,
         const AVPixelFormat inputFormat,
         const int outputWidth,
         const int outputHeight,
-        const AVPixelFormat outputFormat)
+        const AVPixelFormat outputFormat,
+        const ScalingAlgorithm algorithm)
     {
         if (inputWidth <= 0 || inputHeight <= 0 || outputWidth <= 0 ||
             outputHeight <= 0 || inputFormat == AV_PIX_FMT_NONE ||
@@ -85,8 +92,30 @@ namespace VideoScaling
             av_pix_fmt_desc_get(inputFormat);
         const bool rgb =
             descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0;
-        const int flags =
-            SWS_BICUBIC | (rgb ? 0 : SWS_ACCURATE_RND);
+        int flags = 0;
+        switch (algorithm) {
+        case ScalingAlgorithm::FastBilinear:
+            // The cheapest filter and no accurate rounding: for weak CPUs.
+            flags = SWS_FAST_BILINEAR;
+            break;
+        case ScalingAlgorithm::Bilinear:
+            flags = SWS_BILINEAR;
+            break;
+        case ScalingAlgorithm::Point:
+            flags = SWS_POINT;
+            break;
+        case ScalingAlgorithm::Area:
+            flags = SWS_AREA;
+            break;
+        case ScalingAlgorithm::Lanczos:
+            flags = SWS_LANCZOS | (rgb ? 0 : SWS_ACCURATE_RND);
+            break;
+        case ScalingAlgorithm::Spline36:
+        case ScalingAlgorithm::Bicubic:
+        default:
+            flags = SWS_BICUBIC | (rgb ? 0 : SWS_ACCURATE_RND);
+            break;
+        }
         const bool configured =
             av_opt_set_int(context, "sws_flags", flags, 0) >= 0 &&
             // Zero lets libswscale select all useful workers automatically.
@@ -96,6 +125,20 @@ namespace VideoScaling
             return nullptr;
         }
         return context;
+    }
+
+    SwsContext* CreateAutoThreadedBicubicScaler(
+        const int inputWidth,
+        const int inputHeight,
+        const AVPixelFormat inputFormat,
+        const int outputWidth,
+        const int outputHeight,
+        const AVPixelFormat outputFormat)
+    {
+        return CreateAutoThreadedScaler(inputWidth, inputHeight, inputFormat,
+                                        outputWidth, outputHeight,
+                                        outputFormat,
+                                        ScalingAlgorithm::Bicubic);
     }
 
     bool ApplyCenterCrop(AVFrame* frame, const std::uint32_t outputWidth,

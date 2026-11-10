@@ -1,6 +1,5 @@
 #include "PCH.h"
 
-#include "BinkHook.h"
 #include "InputRouter.h"
 
 namespace InputRouter
@@ -9,8 +8,9 @@ namespace InputRouter
     {
         std::mutex hookMutex;
         std::mutex clientSizeMutex;
-        HWND falloutWindow{ nullptr };
+        HWND gameWindow{ nullptr };
         std::atomic<WNDPROC> originalWindowProcedure{ nullptr };
+        std::atomic<MessageHandler> messageHandler{ nullptr };
         constexpr std::uint64_t kClientSizeAvailable{ 1ULL << 63U };
         std::atomic<std::uint64_t> clientSizeState{ 0 };
         std::atomic<bool> clientSizeQueryFailureLogged{ false };
@@ -46,7 +46,7 @@ namespace InputRouter
                 if (!clientSizeQueryFailureLogged.exchange(
                         true, std::memory_order_acq_rel)) {
                     spdlog::warn(
-                        "Could not query the Fallout window client size ({})",
+                        "Could not query the Game window client size ({})",
                         reason);
                 }
                 return;
@@ -64,7 +64,7 @@ namespace InputRouter
                 clientSizeState.store(
                     EncodeClientSize(width, height), std::memory_order_release);
                 spdlog::info(
-                    "Observed Fallout window client size: {}x{} ({})",
+                    "Observed Game window client size: {}x{} ({})",
                     width,
                     height,
                     reason);
@@ -76,7 +76,7 @@ namespace InputRouter
             }
 
             spdlog::info(
-                "Fallout window client size changed: {}x{} -> {}x{} ({})",
+                "Game window client size changed: {}x{} -> {}x{} ({})",
                 previous.width,
                 previous.height,
                 width,
@@ -133,7 +133,8 @@ namespace InputRouter
             const WPARAM wParam,
             const LPARAM lParam)
         {
-            if (BinkHook::HandleWindowMessage(message, wParam, lParam)) {
+            const auto handler = messageHandler.load(std::memory_order_acquire);
+            if (handler && handler(message, wParam, lParam)) {
                 return 0;
             }
 
@@ -161,17 +162,18 @@ namespace InputRouter
         }
     } // namespace
 
-    bool Install()
+    bool Install(const MessageHandler handler, const wchar_t* windowClass)
     {
         std::scoped_lock lock(hookMutex);
+        messageHandler.store(handler, std::memory_order_release);
         if (originalWindowProcedure.load(std::memory_order_acquire) &&
-            IsCurrentProcessWindow(falloutWindow)) {
+            IsCurrentProcessWindow(gameWindow)) {
             return true;
         }
         if (originalWindowProcedure.load(std::memory_order_acquire)) {
             // Do not reuse a stale HWND if Windows has recycled it for a
             // window owned by another process.
-            falloutWindow = nullptr;
+            gameWindow = nullptr;
             originalWindowProcedure.store(nullptr, std::memory_order_release);
             {
                 std::scoped_lock clientSizeLock(clientSizeMutex);
@@ -181,34 +183,34 @@ namespace InputRouter
             }
         }
 
-        falloutWindow = FindWindowW(L"Fallout4", nullptr);
-        if (!IsCurrentProcessWindow(falloutWindow)) {
-            falloutWindow = nullptr;
+        gameWindow = windowClass ? FindWindowW(windowClass, nullptr) : nullptr;
+        if (!IsCurrentProcessWindow(gameWindow)) {
+            gameWindow = nullptr;
             EnumWindows(
-                FindProcessWindow, reinterpret_cast<LPARAM>(&falloutWindow));
+                FindProcessWindow, reinterpret_cast<LPARAM>(&gameWindow));
         }
-        if (!IsCurrentProcessWindow(falloutWindow)) {
-            spdlog::warn("Could not find the Fallout 4 window for MMVP input");
-            falloutWindow = nullptr;
+        if (!IsCurrentProcessWindow(gameWindow)) {
+            spdlog::warn("Could not find the game window for MMVP input");
+            gameWindow = nullptr;
             return false;
         }
 
         SetLastError(ERROR_SUCCESS);
         const WNDPROC previousWindowProcedure =
-            reinterpret_cast<WNDPROC>(SetWindowLongPtrW(falloutWindow,
+            reinterpret_cast<WNDPROC>(SetWindowLongPtrW(gameWindow,
                 GWLP_WNDPROC,
                 reinterpret_cast<LONG_PTR>(&RoutedWindowProcedure)));
         if (!previousWindowProcedure && GetLastError() != ERROR_SUCCESS) {
             spdlog::warn(
-                "Could not subclass the Fallout 4 window for MMVP input: {}",
+                "Could not subclass the game window for MMVP input: {}",
                 GetLastError());
-            falloutWindow = nullptr;
+            gameWindow = nullptr;
             return false;
         }
         originalWindowProcedure.store(
             previousWindowProcedure, std::memory_order_release);
 
-        ObserveClientSize(falloutWindow, "initial");
+        ObserveClientSize(gameWindow, "initial");
         spdlog::info("Installed main-menu input router");
         return true;
     }

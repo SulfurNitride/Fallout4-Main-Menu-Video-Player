@@ -8,6 +8,11 @@ string(REPLACE
 else()
     string(APPEND OPTIONS " --disable-libzimg")
 endif()
+# 32-bit clang-cl: FFmpeg's x86 inline asm (e.g. CABAC) needs more registers than a PIC i686
+# build has. The nasm assembly is unaffected.
+if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
+    string(APPEND OPTIONS " --disable-inline-asm")
+endif()
 
 set(OPTIONS_CROSS "--enable-cross-compile")]=]
     _portfile

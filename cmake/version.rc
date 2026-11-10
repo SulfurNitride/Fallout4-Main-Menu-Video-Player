@@ -18,7 +18,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Main Menu Video Player contributors"
+#ifdef MMVP_OBLIVION
+            VALUE "FileDescription", "Oblivion Main Menu Video Player"
+#elif defined(MMVP_SKYRIM)
+            VALUE "FileDescription", "Skyrim Main Menu Video Player"
+#else
             VALUE "FileDescription", "Fallout 4 Main Menu Video Player"
+#endif
             VALUE "FileVersion", MMVP_VERSION ".0"
             VALUE "InternalName", "MainMenuVideoPlayer"
             VALUE "OriginalFilename", "MainMenuVideoPlayer.dll"

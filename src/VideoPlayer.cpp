@@ -1,5 +1,6 @@
 #include "PCH.h"
 
+#include "AudioDecoder.h"
 #include "AudioOutput.h"
 #include "Config.h"
 #include "FfmpegSupport.h"
@@ -12,19 +13,47 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/channel_layout.h>
 #include <libavutil/pixdesc.h>
-#include <libswresample/swresample.h>
 }
 
 namespace
 {
+    using Clock = std::chrono::steady_clock;
     using FfmpegSupport::AvError;
     using FfmpegSupport::FindDecoder;
     using FfmpegSupport::FindVideoStream;
     using FfmpegSupport::Utf8Path;
 
+    // How long the first video frame waits for its embedded audio to begin so
+    // the two start together. Silent files resolve this almost immediately.
+    constexpr auto kAudioStartTimeout = std::chrono::milliseconds(600);
+    // A frame later than this many frame durations is dropped without being
+    // scaled, which lets a slow decode catch up with the audio clock.
+    constexpr int kMaximumConsecutiveDroppedFrames{ 6 };
+    constexpr int kMaximumConsecutiveScaleFailures{ 30 };
+    // Audio queued beyond this when a loop restarts is cut rather than played
+    // out, so a soundtrack longer than its video cannot drift.
+    constexpr double kLoopFlushThresholdSeconds{ 0.040 };
+
+    [[nodiscard]] Clock::duration ToClockDuration(const double seconds) noexcept
+    {
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(seconds));
+    }
 } // namespace
+
+struct VideoPlayer::PlaybackTimeline
+{
+    enum AudioState : int { kNone = 0, kPending = 1, kPlaying = 2 };
+
+    // Incremented by the video thread every time it rewinds to loop.
+    std::atomic<std::uint64_t> loopGeneration{ 0 };
+    // Presentation time of the frame most recently shown.
+    std::atomic<double> positionSeconds{ 0.0 };
+    std::atomic<int> audioState{ kNone };
+    // steady_clock tick at which embedded audio first became audible.
+    std::atomic<std::int64_t> audioStartTicks{ 0 };
+};
 
 VideoPlayer& VideoPlayer::GetSingleton()
 {
@@ -51,12 +80,14 @@ VideoPlayer::~VideoPlayer()
     overrideAudioWorker_.request_stop();
     wakeCondition_.notify_all();
     overrideAudioCondition_.notify_all();
+    worker_.join();
+    overrideAudioWorker_.join();
 }
 
-void VideoPlayer::OnNativeVideoOpened(const std::uint32_t width,
-                                      const std::uint32_t height,
-                                      const VideoLayout::OutputRect contentRect,
-                                      std::filesystem::path selectedVideo)
+void VideoPlayer::Start(const std::uint32_t width,
+                        const std::uint32_t height,
+                        const VideoLayout::OutputRect contentRect,
+                        std::filesystem::path selectedVideo)
 {
     {
         std::scoped_lock lock(wakeMutex_);
@@ -64,20 +95,51 @@ void VideoPlayer::OnNativeVideoOpened(const std::uint32_t width,
             session_.fetch_add(1, std::memory_order_acq_rel) + 1;
         selectedVideo_ = VideoRequest{ std::move(selectedVideo), width, height,
                                        contentRect, nextSession };
-        nativeVideoActive_.store(true, std::memory_order_release);
+        {
+            std::scoped_lock failureLock(failureMutex_);
+            failure_.reset();
+        }
+        videoActive_.store(true, std::memory_order_release);
+        state_.store(State::Starting, std::memory_order_release);
     }
     wakeCondition_.notify_all();
 }
 
-void VideoPlayer::OnNativeVideoClosed()
+void VideoPlayer::Stop()
 {
     {
         std::scoped_lock lock(wakeMutex_);
         selectedVideo_.reset();
-        nativeVideoActive_.store(false, std::memory_order_release);
+        {
+            std::scoped_lock failureLock(failureMutex_);
+            failure_.reset();
+        }
+        videoActive_.store(false, std::memory_order_release);
         session_.fetch_add(1, std::memory_order_release);
+        state_.store(State::Idle, std::memory_order_release);
     }
     wakeCondition_.notify_all();
+}
+
+void VideoPlayer::SetFailure(const std::uint64_t session,
+                             const std::filesystem::path& path,
+                             std::string reason)
+{
+    // A failure belongs to the session that produced it; ignore late reports
+    // from a video that has already been replaced.
+    if (session_.load(std::memory_order_acquire) != session) {
+        return;
+    }
+    std::scoped_lock lock(failureMutex_);
+    if (!failure_) {
+        failure_ = Failure{ path, std::move(reason) };
+    }
+}
+
+std::optional<VideoPlayer::Failure> VideoPlayer::GetFailure() const
+{
+    std::scoped_lock lock(failureMutex_);
+    return failure_;
 }
 
 void VideoPlayer::StartOverrideAudio(const std::filesystem::path& path)
@@ -85,9 +147,9 @@ void VideoPlayer::StartOverrideAudio(const std::filesystem::path& path)
     {
         std::scoped_lock lock(overrideAudioMutex_);
         overrideAudioPath_ = path;
+        overrideAudioActive_.store(true, std::memory_order_release);
+        overrideAudioSession_.fetch_add(1, std::memory_order_release);
     }
-    overrideAudioActive_.store(true, std::memory_order_release);
-    overrideAudioSession_.fetch_add(1, std::memory_order_release);
     overrideAudioCondition_.notify_all();
 }
 
@@ -96,10 +158,34 @@ void VideoPlayer::StopOverrideAudio()
     {
         std::scoped_lock lock(overrideAudioMutex_);
         overrideAudioPath_.reset();
+        overrideAudioActive_.store(false, std::memory_order_release);
+        overrideAudioSession_.fetch_add(1, std::memory_order_release);
     }
-    overrideAudioActive_.store(false, std::memory_order_release);
-    overrideAudioSession_.fetch_add(1, std::memory_order_release);
     overrideAudioCondition_.notify_all();
+}
+
+std::optional<std::filesystem::path> VideoPlayer::ChooseRandomDecodable(
+    std::vector<std::filesystem::path> sources)
+{
+    {
+        std::scoped_lock lock(audioSelectionMutex_);
+        std::ranges::shuffle(sources, audioRandom_);
+        // Never repeat the previous soundtrack back to back.
+        if (sources.size() > 1 && sources.front() == previousAudio_) {
+            std::swap(sources.front(), sources[1]);
+        }
+    }
+    for (const auto& source : sources) {
+        if (!HasDecodableAudioTrack(source)) {
+            spdlog::warn("Ignoring audio source with no usable audio track: {}",
+                         Utf8Path(source));
+            continue;
+        }
+        std::scoped_lock lock(audioSelectionMutex_);
+        previousAudio_ = source;
+        return source;
+    }
+    return std::nullopt;
 }
 
 std::optional<std::filesystem::path> VideoPlayer::PickDedicatedAudio()
@@ -115,27 +201,10 @@ std::optional<std::filesystem::path> VideoPlayer::PickDedicatedAudio()
         return std::nullopt;
     }
 
-    {
-        std::scoped_lock lock(audioSelectionMutex_);
-        std::ranges::shuffle(sources, audioRandom_);
-        if (sources.size() > 1 && sources.front() == previousAudio_) {
-            std::swap(sources.front(), sources[1]);
-        }
-    }
-    for (const auto& source : sources) {
-        if (!HasDecodableAudioTrack(source)) {
-            spdlog::warn("Ignoring dedicated audio source with no usable audio "
-                         "track: {}",
-                         Utf8Path(source));
-            continue;
-        }
-        {
-            std::scoped_lock lock(audioSelectionMutex_);
-            previousAudio_ = source;
-        }
+    if (auto selected = ChooseRandomDecodable(std::move(sources))) {
         spdlog::info("Selected dedicated main-menu audio: {}",
-                     Utf8Path(source));
-        return source;
+                     Utf8Path(*selected));
+        return selected;
     }
     spdlog::warn(
         "No decodable dedicated main-menu audio sources were found in {}",
@@ -162,15 +231,8 @@ VideoPlayer::PickDedicatedAudioForVideo(const std::filesystem::path& video,
 
     const std::wstring videoStem = video.stem().wstring();
     for (const auto& source : sources) {
-        const bool matching = [&] {
-            const std::wstring sourceStem = source.stem().wstring();
-            return std::ranges::equal(
-                videoStem, sourceStem,
-                [](const wchar_t left, const wchar_t right) {
-                    return std::towlower(left) == std::towlower(right);
-                });
-        }();
-        if (!matching) {
+        if (!MainMenuMedia::EqualsInsensitive(videoStem,
+                                              source.stem().wstring())) {
             continue;
         }
         if (!HasDecodableAudioTrack(source)) {
@@ -179,35 +241,22 @@ VideoPlayer::PickDedicatedAudioForVideo(const std::filesystem::path& video,
                          Utf8Path(source));
             continue;
         }
-        std::scoped_lock lock(audioSelectionMutex_);
-        previousAudio_ = source;
+        {
+            std::scoped_lock lock(audioSelectionMutex_);
+            previousAudio_ = source;
+        }
         spdlog::info("Selected same-name main-menu audio for {}: {}",
-                     Utf8Path(video.filename()), Utf8Path(previousAudio_));
-        return previousAudio_;
+                     Utf8Path(video.filename()), Utf8Path(source));
+        return source;
     }
 
     if (!allowRandomFallback) {
         return std::nullopt;
     }
-
-    {
-        std::scoped_lock lock(audioSelectionMutex_);
-        std::ranges::shuffle(sources, audioRandom_);
-        if (sources.size() > 1 && sources.front() == previousAudio_) {
-            std::swap(sources.front(), sources[1]);
-        }
-    }
-    for (const auto& source : sources) {
-        if (!HasDecodableAudioTrack(source)) {
-            continue;
-        }
-        {
-            std::scoped_lock lock(audioSelectionMutex_);
-            previousAudio_ = source;
-        }
+    if (auto selected = ChooseRandomDecodable(std::move(sources))) {
         spdlog::info("Selected random main-menu audio for silent video {}: {}",
-                     Utf8Path(video.filename()), Utf8Path(source));
-        return source;
+                     Utf8Path(video.filename()), Utf8Path(*selected));
+        return selected;
     }
     spdlog::warn("No decodable dedicated soundtrack was available for {}",
                  Utf8Path(video.filename()));
@@ -226,7 +275,6 @@ bool VideoPlayer::HasDecodableAudioTrack(
     static std::mutex cacheMutex;
     static std::unordered_map<std::string, ProbeResult> cache;
 
-    AVFormatContext* format = nullptr;
     const std::string nativePath = Utf8Path(path);
     std::error_code fileError;
     const auto modified = std::filesystem::last_write_time(path, fileError);
@@ -243,51 +291,7 @@ bool VideoPlayer::HasDecodableAudioTrack(
         }
     }
 
-    const int opened =
-        avformat_open_input(&format, nativePath.c_str(), nullptr, nullptr);
-    if (opened < 0 || !format) {
-        avformat_close_input(&format);
-        if (metadataValid) {
-            std::scoped_lock lock(cacheMutex);
-            cache[nativePath] = { modified, size, false };
-        }
-        return false;
-    }
-
-    if (avformat_find_stream_info(format, nullptr) < 0) {
-        avformat_close_input(&format);
-        if (metadataValid) {
-            std::scoped_lock lock(cacheMutex);
-            cache[nativePath] = { modified, size, false };
-        }
-        return false;
-    }
-    bool decodable = false;
-    for (unsigned int index = 0; index < format->nb_streams; ++index) {
-        const AVStream* stream = format->streams[index];
-        if (!stream || !stream->codecpar ||
-            stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
-            continue;
-        }
-        const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
-        AVCodecContext* decoder =
-            codec ? avcodec_alloc_context3(codec) : nullptr;
-        if (!decoder) {
-            continue;
-        }
-        int result = avcodec_parameters_to_context(decoder, stream->codecpar);
-        if (result >= 0) {
-            result = avcodec_open2(decoder, codec, nullptr);
-        }
-        const bool usable = result >= 0 && decoder->sample_rate > 0 &&
-                            decoder->ch_layout.nb_channels > 0;
-        avcodec_free_context(&decoder);
-        if (usable) {
-            decodable = true;
-            break;
-        }
-    }
-    avformat_close_input(&format);
+    const bool decodable = AudioDecoder::CanDecode(path);
     if (metadataValid) {
         std::scoped_lock lock(cacheMutex);
         cache[nativePath] = { modified, size, decodable };
@@ -322,7 +326,8 @@ void VideoPlayer::AdjustVolume(const float delta)
         current, std::clamp(current + delta, 0.0F, 2.0F),
         std::memory_order_acq_rel)) {
     }
-    spdlog::info("Main-menu audio volume set to {:.0f}%", Volume() * 100.0F);
+    spdlog::info("Main-menu audio volume set to {:.0f}% (gain {:.2f})",
+                 Volume() * 100.0F, Gain());
 }
 
 float VideoPlayer::Volume() const noexcept
@@ -330,9 +335,26 @@ float VideoPlayer::Volume() const noexcept
     return volume_.load(std::memory_order_acquire);
 }
 
+float VideoPlayer::Gain() const noexcept
+{
+    return GainForVolume(Volume());
+}
+
+void VideoPlayer::ReleaseAudioEngine()
+{
+    AudioOutput::ReleaseSharedEngine();
+}
+
 std::shared_ptr<const VideoFrame> VideoPlayer::GetLatestFrame() const
 {
-    return latestFrame_.load(std::memory_order_acquire);
+    const auto frame = latestFrame_.load(std::memory_order_acquire);
+    return frame && frame->session == session_.load(std::memory_order_acquire)
+               ? frame : nullptr;
+}
+
+VideoPlayer::State VideoPlayer::GetState() const noexcept
+{
+    return state_.load(std::memory_order_acquire);
 }
 
 void VideoPlayer::Worker(std::stop_token stopToken)
@@ -353,7 +375,7 @@ void VideoPlayer::Worker(std::stop_token stopToken)
                 return;
             }
             handledSession = session_.load(std::memory_order_acquire);
-            videoActive = nativeVideoActive_.load(std::memory_order_acquire);
+            videoActive = videoActive_.load(std::memory_order_acquire);
             if (selectedVideo_) {
                 selected = std::move(*selectedVideo_);
             }
@@ -366,7 +388,17 @@ void VideoPlayer::Worker(std::stop_token stopToken)
         }
         spdlog::info("Main-menu session {} selected video: {}", handledSession,
                      Utf8Path(selected.path));
-        DecodeSession(selected, selected.session, stopToken);
+        (void)DecodeSession(selected, selected.session, stopToken);
+        {
+            std::scoped_lock lock(wakeMutex_);
+            if (SessionActive(selected.session)) {
+                // DecodeSession normally records why it gave up. Make sure a
+                // reason always exists for the failure that is reported.
+                SetFailure(selected.session, selected.path,
+                           "playback stopped unexpectedly");
+                state_.store(State::Failed, std::memory_order_release);
+            }
+        }
         latestFrame_.store({}, std::memory_order_release);
         for (auto& frame : framePool_) {
             frame.reset();
@@ -376,7 +408,7 @@ void VideoPlayer::Worker(std::stop_token stopToken)
 
 bool VideoPlayer::SessionActive(const std::uint64_t session) const
 {
-    return nativeVideoActive_.load(std::memory_order_acquire) &&
+    return videoActive_.load(std::memory_order_acquire) &&
            session_.load(std::memory_order_acquire) == session;
 }
 
@@ -388,299 +420,287 @@ bool VideoPlayer::OverrideAudioSessionActive(const std::uint64_t session) const
 
 void VideoPlayer::OverrideAudioWorker(std::stop_token stopToken)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     std::uint64_t handledSession = 0;
 
     while (!stopToken.stop_requested()) {
+        std::optional<std::filesystem::path> path;
         {
             std::unique_lock lock(overrideAudioMutex_);
             overrideAudioCondition_.wait(lock, stopToken, [&] {
                 return overrideAudioSession_.load(std::memory_order_acquire) !=
                        handledSession;
             });
-        }
-        if (stopToken.stop_requested()) {
-            return;
-        }
-
-        handledSession = overrideAudioSession_.load(std::memory_order_acquire);
-        if (!overrideAudioActive_.load(std::memory_order_acquire)) {
-            continue;
-        }
-
-        std::optional<std::filesystem::path> path;
-        {
-            std::scoped_lock lock(overrideAudioMutex_);
-            path = overrideAudioPath_;
+            if (stopToken.stop_requested()) return;
+            handledSession = overrideAudioSession_.load(std::memory_order_acquire);
+            if (overrideAudioActive_.load(std::memory_order_acquire))
+                path = overrideAudioPath_;
         }
         if (!path) {
             continue;
         }
 
         spdlog::info("Starting main-menu override audio: {}", Utf8Path(*path));
-        const bool started =
-            DecodeAudioSession(*path, handledSession, stopToken, true);
-        if (!started && OverrideAudioSessionActive(handledSession)) {
-            overrideAudioActive_.store(false, std::memory_order_release);
-            SetOriginalAudioPreferred(true);
-            SetOriginalAudioAudible(true);
-            spdlog::warn("Override audio failed; restored the selected video's "
-                         "audio");
+        const bool started = OverrideAudioSession(*path, handledSession, stopToken);
+        if (!started) {
+            std::scoped_lock lock(overrideAudioMutex_);
+            if (OverrideAudioSessionActive(handledSession)) {
+                overrideAudioActive_.store(false, std::memory_order_release);
+                SetOriginalAudioPreferred(true);
+                SetOriginalAudioAudible(true);
+                spdlog::warn("Override audio failed; restored the selected video's "
+                             "audio");
+            }
         }
     }
 }
 
-bool VideoPlayer::DecodeAudioSession(const std::filesystem::path& path,
-                                     const std::uint64_t session,
-                                     std::stop_token stopToken,
-                                     const bool overrideAudio)
+bool VideoPlayer::OverrideAudioSession(const std::filesystem::path& path,
+                                       const std::uint64_t session,
+                                       std::stop_token stopToken)
 {
-    constexpr int kOutputSampleRate{ 48000 };
-    constexpr int kOutputChannels{ 2 };
-    constexpr AVSampleFormat kOutputFormat{ AV_SAMPLE_FMT_S16 };
-
-    const auto sessionActive = [&] {
-        return overrideAudio ? OverrideAudioSessionActive(session)
-                             : SessionActive(session);
+    const auto sessionAlive = [&] {
+        return !stopToken.stop_requested() && OverrideAudioSessionActive(session);
     };
 
-    while (!overrideAudio && !stopToken.stop_requested() && sessionActive() &&
-           !GetLatestFrame()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    if (stopToken.stop_requested() || !sessionActive()) {
+    AudioDecoder decoder;
+    std::string error;
+    if (!decoder.Open(path, &error)) {
+        spdlog::error("Audio decoder could not use {}: {}", Utf8Path(path),
+                      error);
         return false;
     }
-
-    AVFormatContext* format = nullptr;
-    AVCodecContext* decoder = nullptr;
-    AVPacket* packet = nullptr;
-    AVFrame* decoded = nullptr;
-    SwrContext* resampler = nullptr;
     AudioOutput output;
-
-    const auto cleanUp = [&] {
-        output.Reset();
-        swr_free(&resampler);
-        av_frame_free(&decoded);
-        av_packet_free(&packet);
-        avcodec_free_context(&decoder);
-        avformat_close_input(&format);
-    };
-
-    const std::string nativePath = Utf8Path(path);
-    int result =
-        avformat_open_input(&format, nativePath.c_str(), nullptr, nullptr);
-    if (result < 0) {
-        spdlog::error("Audio decoder could not open {}: {}", nativePath,
-                      AvError(result));
-        cleanUp();
+    if (!output.Initialize(AudioDecoder::kSampleRate, AudioDecoder::kChannels)) {
         return false;
     }
-
-    int audioStream = -1;
-    const AVCodec* codec = nullptr;
-    const auto openFirstDecodableAudioStream = [&] {
-        for (unsigned int index = 0; index < format->nb_streams; ++index) {
-            AVStream* stream = format->streams[index];
-            if (!stream || !stream->codecpar ||
-                stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
-                continue;
-            }
-
-            const AVCodec* candidate =
-                avcodec_find_decoder(stream->codecpar->codec_id);
-            AVCodecContext* candidateDecoder =
-                candidate ? avcodec_alloc_context3(candidate) : nullptr;
-            if (!candidateDecoder) {
-                continue;
-            }
-            int candidateResult = avcodec_parameters_to_context(
-                candidateDecoder, stream->codecpar);
-            if (candidateResult >= 0) {
-                candidateResult =
-                    avcodec_open2(candidateDecoder, candidate, nullptr);
-            }
-            if (candidateResult >= 0 && candidateDecoder->sample_rate > 0 &&
-                candidateDecoder->ch_layout.nb_channels > 0) {
-                audioStream = static_cast<int>(index);
-                codec = candidate;
-                decoder = candidateDecoder;
-                return true;
-            }
-            avcodec_free_context(&candidateDecoder);
-        }
-        return false;
-    };
-
-    if (!openFirstDecodableAudioStream()) {
-        result = avformat_find_stream_info(format, nullptr);
-        if (result < 0 || !openFirstDecodableAudioStream()) {
-            spdlog::info(
-                "Selected main-menu media has no decodable audio stream");
-            cleanUp();
-            return false;
-        }
-    }
-
-    const int inputChannels = decoder->ch_layout.nb_channels;
-    AVChannelLayout inputLayout{};
-    int layoutResult = 0;
-    if (av_channel_layout_check(&decoder->ch_layout) &&
-        decoder->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC) {
-        layoutResult =
-            av_channel_layout_copy(&inputLayout, &decoder->ch_layout);
-    } else {
-        av_channel_layout_default(&inputLayout, inputChannels);
-    }
-    AVChannelLayout outputLayout = AV_CHANNEL_LAYOUT_STEREO;
-    if (layoutResult >= 0) {
-        layoutResult = swr_alloc_set_opts2(&resampler, &outputLayout,
-                                           kOutputFormat, kOutputSampleRate,
-                                           &inputLayout, decoder->sample_fmt,
-                                           decoder->sample_rate, 0, nullptr);
-    }
-    av_channel_layout_uninit(&inputLayout);
-    av_channel_layout_uninit(&outputLayout);
-    if (layoutResult < 0 || !resampler || swr_init(resampler) < 0) {
-        spdlog::error("FFmpeg could not initialize audio resampling");
-        cleanUp();
-        return false;
-    }
-
-    packet = av_packet_alloc();
-    decoded = av_frame_alloc();
-    if (!packet || !decoded) {
-        spdlog::error("FFmpeg could not allocate audio decoding resources");
-        cleanUp();
-        return false;
-    }
-    if (!output.Initialize(kOutputSampleRate, kOutputChannels)) {
-        cleanUp();
-        return false;
-    }
-    output.SetVolume(overrideAudio || OriginalAudioAudible() ? Volume() : 0.0F);
-
+    output.SetVolume(Gain());
     spdlog::info("Playing audio stream {} with {} decoder: {} Hz, {} channels",
-                 audioStream, codec->name, decoder->sample_rate, inputChannels);
+                 decoder.StreamIndex(), decoder.CodecName(),
+                 decoder.SourceSampleRate(), decoder.SourceChannels());
 
-    AVStream* stream = format->streams[audioStream];
     bool playbackFailed = false;
-    while (!stopToken.stop_requested() && sessionActive() && !playbackFailed) {
+    std::size_t producedSinceRewind = 0;
+    std::vector<std::uint8_t> samples;
+    while (sessionAlive() && !playbackFailed) {
         if (!PlaybackGate::MayAdvance()) {
             output.Pause();
-            while (!stopToken.stop_requested() && sessionActive() &&
-                   !PlaybackGate::MayAdvance()) {
+            while (sessionAlive() && !PlaybackGate::MayAdvance()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             output.Resume();
-            if (stopToken.stop_requested() || !sessionActive()) {
-                break;
-            }
-        }
-
-        output.SetVolume(overrideAudio || OriginalAudioAudible() ? Volume()
-                                                                 : 0.0F);
-        result = av_read_frame(format, packet);
-        if (result < 0) {
-            const std::int64_t seekTarget =
-                stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
-            if (av_seek_frame(format, audioStream, seekTarget,
-                              AVSEEK_FLAG_BACKWARD) < 0) {
-                spdlog::warn("Audio reached EOF and could not seek to loop");
-                playbackFailed = true;
-                break;
-            }
-            avcodec_flush_buffers(decoder);
-            swr_close(resampler);
-            if (swr_init(resampler) < 0) {
-                spdlog::warn("Audio resampler could not restart for looping");
-                playbackFailed = true;
-                break;
-            }
             continue;
         }
+        output.SetVolume(Gain());
 
-        if (packet->stream_index != audioStream) {
-            av_packet_unref(packet);
-            continue;
-        }
-
-        result = avcodec_send_packet(decoder, packet);
-        av_packet_unref(packet);
-        if (result < 0) {
-            continue;
-        }
-
-        while (!playbackFailed &&
-               avcodec_receive_frame(decoder, decoded) == 0) {
-            if (stopToken.stop_requested() || !sessionActive()) {
-                break;
-            }
-            if (!PlaybackGate::MayAdvance()) {
-                output.Pause();
-                while (!stopToken.stop_requested() && sessionActive() &&
-                       !PlaybackGate::MayAdvance()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-                output.Resume();
-                if (stopToken.stop_requested() || !sessionActive()) {
-                    break;
-                }
-            }
-
-            const std::int64_t delayedSamples =
-                swr_get_delay(resampler, decoder->sample_rate);
-            const int outputCapacity = static_cast<int>(av_rescale_rnd(
-                delayedSamples + decoded->nb_samples, kOutputSampleRate,
-                decoder->sample_rate, AV_ROUND_UP));
-            constexpr int kMaximumOutputSamples = kOutputSampleRate * 10;
-            if (outputCapacity <= 0 || outputCapacity > kMaximumOutputSamples) {
-                if (outputCapacity > kMaximumOutputSamples) {
-                    spdlog::error(
-                        "Rejected an implausibly large decoded audio frame "
-                        "({} samples)",
-                        outputCapacity);
-                    playbackFailed = true;
-                }
-                av_frame_unref(decoded);
-                continue;
-            }
-
-            std::vector<std::uint8_t> samples;
-            try {
-                samples.resize(static_cast<std::size_t>(outputCapacity) *
-                               kOutputChannels * sizeof(std::int16_t));
-            } catch (const std::bad_alloc&) {
-                spdlog::error(
-                    "Could not allocate a decoded main-menu audio buffer");
-                av_frame_unref(decoded);
-                playbackFailed = true;
-                break;
-            }
-            std::uint8_t* outputPlanes[]{ samples.data() };
-            const int converted = swr_convert(
-                resampler, outputPlanes, outputCapacity,
-                const_cast<const std::uint8_t**>(decoded->extended_data),
-                decoded->nb_samples);
-            av_frame_unref(decoded);
-            if (converted <= 0) {
-                continue;
-            }
-
-            samples.resize(static_cast<std::size_t>(converted) *
-                           kOutputChannels * sizeof(std::int16_t));
-            if (!output.Submit(std::move(samples))) {
+        double startSeconds = -1.0;
+        switch (decoder.Read(samples, startSeconds)) {
+        case AudioDecoder::Status::Samples: {
+            producedSinceRewind += samples.size();
+            const auto result = output.Submit(std::move(samples), [&] {
+                return !sessionAlive();
+            });
+            samples.clear();
+            if (result == AudioOutput::SubmitResult::Failed) {
                 spdlog::warn("XAudio2 rejected an audio buffer");
                 playbackFailed = true;
-                break;
             }
+            break;
+        }
+        case AudioDecoder::Status::EndOfStream:
+            // A soundtrack that decodes to nothing must not rewind forever.
+            if (producedSinceRewind == 0 || !decoder.SeekTo(0.0)) {
+                spdlog::warn("Audio reached EOF and could not loop");
+                playbackFailed = true;
+            }
+            producedSinceRewind = 0;
+            break;
+        case AudioDecoder::Status::Error:
+            spdlog::warn("Audio decoding failed");
+            playbackFailed = true;
+            break;
+        }
+    }
+
+    spdlog::info("Stopped override audio for main-menu session {}", session);
+    output.FadeOutAndReset();
+    return !playbackFailed;
+}
+
+void VideoPlayer::EmbeddedAudioWorker(
+    const std::filesystem::path& path,
+    const std::uint64_t session,
+    const std::shared_ptr<PlaybackTimeline>& timeline,
+    std::stop_token stopToken)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+
+    const auto sessionAlive = [&] {
+        return !stopToken.stop_requested() && SessionActive(session);
+    };
+    const auto setState = [&](const int state) {
+        timeline->audioState.store(state, std::memory_order_release);
+    };
+
+    AudioDecoder decoder;
+    AudioOutput output;
+    bool decoderOpen = false;
+    bool outputRunning = false;
+    bool unavailable = false;
+    bool atEndOfStream = false;
+    bool needsReposition = false;
+    double skipUntilSeconds = -1.0;
+    std::uint64_t handledLoop =
+        timeline->loopGeneration.load(std::memory_order_acquire);
+    std::vector<std::uint8_t> samples;
+
+    const auto giveUp = [&] {
+        unavailable = true;
+        if (outputRunning) {
+            output.Reset();
+            outputRunning = false;
+        }
+        setState(PlaybackTimeline::kNone);
+    };
+
+    while (sessionAlive()) {
+        // The video's own audio only runs while it can be heard. Switching to
+        // a dedicated soundtrack releases the decoder and output entirely, and
+        // switching back resumes at the current position of the video.
+        if (unavailable || !OriginalAudioAudible()) {
+            if (outputRunning) {
+                output.FadeOutAndReset();
+                outputRunning = false;
+                needsReposition = true;
+            }
+            if (timeline->audioState.load(std::memory_order_acquire) ==
+                PlaybackTimeline::kPending) {
+                setState(PlaybackTimeline::kNone);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
+
+        if (!decoderOpen) {
+            std::string error;
+            if (!decoder.Open(path, &error)) {
+                spdlog::info(
+                    "Selected main-menu media has no decodable audio stream "
+                    "({})",
+                    error);
+                giveUp();
+                continue;
+            }
+            decoderOpen = true;
+            spdlog::info(
+                "Playing audio stream {} with {} decoder: {} Hz, {} channels",
+                decoder.StreamIndex(), decoder.CodecName(),
+                decoder.SourceSampleRate(), decoder.SourceChannels());
+        }
+
+        if (!outputRunning) {
+            if (!output.Initialize(AudioDecoder::kSampleRate,
+                                   AudioDecoder::kChannels)) {
+                giveUp();
+                continue;
+            }
+            outputRunning = true;
+            atEndOfStream = false;
+            if (needsReposition) {
+                const double target = std::max(
+                    0.0, timeline->positionSeconds.load(
+                             std::memory_order_acquire));
+                if (!decoder.SeekTo(target)) {
+                    giveUp();
+                    continue;
+                }
+                skipUntilSeconds = target;
+                needsReposition = false;
+            }
+        }
+
+        if (!PlaybackGate::MayAdvance()) {
+            output.Pause();
+            while (sessionAlive() && !PlaybackGate::MayAdvance()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            output.Resume();
+            continue;
+        }
+        output.SetVolume(Gain());
+
+        // The video rewound to loop: follow it. Audio that is nearly finished
+        // plays out; anything longer is cut so the two never drift apart.
+        const auto generation =
+            timeline->loopGeneration.load(std::memory_order_acquire);
+        if (generation != handledLoop) {
+            handledLoop = generation;
+            if (output.QueuedSeconds() > kLoopFlushThresholdSeconds) {
+                output.Flush();
+            }
+            if (!decoder.SeekTo(0.0)) {
+                spdlog::warn("Audio could not rewind to follow the video loop");
+                giveUp();
+                continue;
+            }
+            atEndOfStream = false;
+            skipUntilSeconds = -1.0;
+        }
+
+        if (atEndOfStream) {
+            // Shorter than the video: wait silently for the next loop.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        double startSeconds = -1.0;
+        const auto status = decoder.Read(samples, startSeconds);
+        if (status == AudioDecoder::Status::Error) {
+            spdlog::warn("Audio decoding failed");
+            giveUp();
+            continue;
+        }
+        if (status == AudioDecoder::Status::EndOfStream) {
+            atEndOfStream = true;
+            continue;
+        }
+
+        if (skipUntilSeconds >= 0.0 && startSeconds >= 0.0) {
+            // After a seek the decoder starts at the previous keyframe; drop
+            // audio that the video has already moved past.
+            const double endSeconds =
+                startSeconds + AudioDecoder::SecondsForBytes(samples.size());
+            if (endSeconds <= skipUntilSeconds) {
+                continue;
+            }
+        }
+        skipUntilSeconds = -1.0;
+
+        const auto result = output.Submit(std::move(samples), [&] {
+            return !sessionAlive() || !OriginalAudioAudible() ||
+                   timeline->loopGeneration.load(std::memory_order_acquire) !=
+                       handledLoop;
+        });
+        samples.clear();
+        if (result == AudioOutput::SubmitResult::Failed) {
+            spdlog::warn("XAudio2 rejected an audio buffer");
+            giveUp();
+            continue;
+        }
+        if (result == AudioOutput::SubmitResult::Queued &&
+            timeline->audioState.load(std::memory_order_acquire) ==
+                PlaybackTimeline::kPending) {
+            timeline->audioStartTicks.store(
+                Clock::now().time_since_epoch().count(),
+                std::memory_order_release);
+            setState(PlaybackTimeline::kPlaying);
         }
     }
 
     spdlog::info("Stopped audio for main-menu session {}", session);
-    cleanUp();
-    return !playbackFailed;
+    if (outputRunning) {
+        output.FadeOutAndReset();
+    }
 }
 
 bool VideoPlayer::DecodeSession(const VideoRequest& request,
@@ -688,11 +708,14 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                                 std::stop_token stopToken)
 {
     const auto& path = request.path;
+    const std::string nativePath = Utf8Path(path);
     AVFormatContext* format = nullptr;
     AVCodecContext* decoder = nullptr;
     AVPacket* packet = nullptr;
     AVFrame* decoded = nullptr;
     VideoScaling::FrameScaler converter;
+    const auto timeline = std::make_shared<PlaybackTimeline>();
+    std::jthread audioWorker;
 
     const auto cleanUp = [&] {
         converter.Reset();
@@ -701,28 +724,42 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
         avcodec_free_context(&decoder);
         avformat_close_input(&format);
     };
+    // Records why the video cannot be played so the menu can tell the user and
+    // skip to another one. The reason is also written to the log file.
+    const auto fail = [&](std::string reason) {
+        spdlog::error("Unsupported or unplayable video {}: {}", nativePath,
+                      reason);
+        SetFailure(session, path, std::move(reason));
+        cleanUp();
+        return false;
+    };
+    const auto sessionAlive = [&] {
+        return !stopToken.stop_requested() && SessionActive(session);
+    };
 
-    const std::string nativePath = Utf8Path(path);
     int result =
         avformat_open_input(&format, nativePath.c_str(), nullptr, nullptr);
     if (result < 0) {
-        spdlog::error("FFmpeg could not open {}: {}", nativePath,
-                      AvError(result));
-        cleanUp();
-        return false;
+        return fail(std::format("the file could not be opened ({})",
+                                AvError(result)));
     }
 
     // MP4 and Matroska expose their track list during avformat_open_input, so
     // avoid an unnecessary packet-probing pass before opening the decoder.
-    const int videoStream = FindVideoStream(format);
-    const AVCodec* codec =
-        videoStream >= 0 ? FindDecoder(format->streams[videoStream]->codecpar)
-                         : nullptr;
-    if (videoStream < 0 || !codec) {
-        spdlog::error("FFmpeg found no decodable video stream in {}",
-                      nativePath);
-        cleanUp();
-        return false;
+    int videoStream = FindVideoStream(format);
+    if (videoStream < 0 || format->streams[videoStream]->codecpar->codec_id == AV_CODEC_ID_NONE) {
+        (void)avformat_find_stream_info(format, nullptr);
+        videoStream = FindVideoStream(format);
+    }
+    if (videoStream < 0) {
+        return fail("the file contains no video stream");
+    }
+    const AVCodecParameters* parameters = format->streams[videoStream]->codecpar;
+    const AVCodec* codec = FindDecoder(parameters);
+    if (!codec) {
+        return fail(std::format(
+            "no decoder for the '{}' video codec is available",
+            avcodec_get_name(parameters->codec_id)));
     }
 
     spdlog::info("Opening {} decoder for video stream {}", codec->name,
@@ -730,31 +767,26 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
 
     decoder = avcodec_alloc_context3(codec);
     if (!decoder) {
-        spdlog::error("FFmpeg could not allocate a video decoder");
-        cleanUp();
-        return false;
+        return fail("FFmpeg could not allocate a video decoder");
     }
 
-    result = avcodec_parameters_to_context(
-        decoder, format->streams[videoStream]->codecpar);
+    result = avcodec_parameters_to_context(decoder, parameters);
     if (result >= 0) {
         decoder->thread_count = 4;
         decoder->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
         result = avcodec_open2(decoder, codec, nullptr);
     }
-    if (result < 0 || decoder->width <= 0 || decoder->height <= 0) {
-        spdlog::error("FFmpeg could not initialize decoder {}: {}", codec->name,
-                      AvError(result));
-        cleanUp();
-        return false;
+    // Some codecs expose their dimensions only after decoding a packet.
+    // Validate the decoded AVFrame when cropping, not this initial context.
+    if (result < 0) {
+        return fail(std::format("the '{}' decoder could not start ({})",
+                                codec->name, AvError(result)));
     }
 
     packet = av_packet_alloc();
     decoded = av_frame_alloc();
     if (!packet || !decoded) {
-        spdlog::error("FFmpeg could not allocate decoding resources");
-        cleanUp();
-        return false;
+        return fail("FFmpeg could not allocate decoding resources");
     }
 
     AVStream* stream = format->streams[videoStream];
@@ -767,70 +799,112 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
     const std::uint32_t outputWidth = request.outputWidth;
     const std::uint32_t outputHeight = request.outputHeight;
     const VideoLayout::OutputRect contentRect = request.contentRect;
-    if (outputWidth == 0 || outputHeight == 0 || contentRect.width == 0 ||
+    if (outputWidth == 0 || outputHeight == 0 || outputWidth > 16384 ||
+        outputHeight > 16384 ||
+        static_cast<std::uint64_t>(outputWidth) * outputHeight > 67108864 ||
+        contentRect.width == 0 ||
         contentRect.height == 0 ||
         static_cast<std::uint64_t>(contentRect.x) + contentRect.width >
             outputWidth ||
         static_cast<std::uint64_t>(contentRect.y) + contentRect.height >
             outputHeight) {
-        spdlog::error("Native main-menu output dimensions are unavailable");
-        cleanUp();
-        return false;
+        return fail("the native main-menu output dimensions are unavailable");
     }
 
-    std::jthread audioWorker(
-        [this, path, session](std::stop_token audioStopToken) {
-            (void)DecodeAudioSession(path, session, audioStopToken, false);
+    // The video's own audio is decoded by a second thread that follows this
+    // thread's clock. It only does any work while that audio is audible.
+    timeline->audioState.store(OriginalAudioAudible()
+                                   ? PlaybackTimeline::kPending
+                                   : PlaybackTimeline::kNone,
+                               std::memory_order_release);
+    audioWorker = std::jthread(
+        [this, path, session, timeline](std::stop_token audioStopToken) {
+            EmbeddedAudioWorker(path, session, timeline, audioStopToken);
         });
 
     std::int64_t firstTimestamp = AV_NOPTS_VALUE;
     std::uint64_t fallbackFrame = 0;
-    auto playbackStart = std::chrono::steady_clock::now();
+    auto playbackStart = Clock::now();
+    bool needAnchor = true;
+    bool firstAnchor = true;
     bool loggedScalingInfo = false;
     bool loggedScalingFallback = false;
+    bool loggedDroppedFrames = false;
+    bool presentedThisLoop = false;
+    int consecutiveDrops = 0;
+    int consecutiveScaleFailures = 0;
+    double lastFrameEndSeconds = 0.0;
+    std::string endReason;
 
-    while (!stopToken.stop_requested() && SessionActive(session)) {
-        if (!PlaybackGate::MayAdvance()) {
-            const auto pauseStart = std::chrono::steady_clock::now();
-            while (!stopToken.stop_requested() && SessionActive(session) &&
-                   !PlaybackGate::MayAdvance()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto waitWhilePaused = [&] {
+        if (PlaybackGate::MayAdvance()) {
+            return true;
+        }
+        const auto pauseStart = Clock::now();
+        while (sessionAlive() && !PlaybackGate::MayAdvance()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        playbackStart += Clock::now() - pauseStart;
+        return sessionAlive();
+    };
+
+    // The first frame of a pass is shown when it is actually produced. Without
+    // this, decoder latency made the opening frames look late and they were
+    // fast-forwarded. On the first pass it also waits for the embedded audio,
+    // so sound and picture begin together.
+    const auto anchorClock = [&](const double firstFrameSeconds) {
+        auto anchor = Clock::now();
+        if (firstAnchor) {
+            const auto deadline = anchor + kAudioStartTimeout;
+            while (sessionAlive() && Clock::now() < deadline &&
+                   timeline->audioState.load(std::memory_order_acquire) ==
+                       PlaybackTimeline::kPending) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            playbackStart += std::chrono::steady_clock::now() - pauseStart;
-            if (stopToken.stop_requested() || !SessionActive(session)) {
-                break;
+            if (timeline->audioState.load(std::memory_order_acquire) ==
+                PlaybackTimeline::kPlaying) {
+                const Clock::time_point audioStart{ Clock::duration(
+                    timeline->audioStartTicks.load(
+                        std::memory_order_acquire)) };
+                // Audio that began long ago says nothing useful about this
+                // video; only trust a recent start.
+                if (Clock::now() - audioStart < std::chrono::seconds(1)) {
+                    anchor = audioStart;
+                }
             }
+        }
+        playbackStart = anchor - ToClockDuration(std::max(0.0, firstFrameSeconds));
+        needAnchor = false;
+        firstAnchor = false;
+    };
+
+    while (sessionAlive()) {
+        if (!waitWhilePaused()) {
+            break;
         }
 
         result = av_read_frame(format, packet);
-        if (result < 0) {
-            const std::int64_t seekTarget =
-                stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
-            if (av_seek_frame(format, videoStream, seekTarget,
-                              AVSEEK_FLAG_BACKWARD) < 0) {
-                spdlog::warn("Video reached EOF and could not seek to loop");
-                break;
-            }
-            avcodec_flush_buffers(decoder);
-            firstTimestamp = AV_NOPTS_VALUE;
-            fallbackFrame = 0;
-            playbackStart = std::chrono::steady_clock::now();
-            continue;
+        const bool atEnd = result == AVERROR_EOF;
+        if (result < 0 && !atEnd) {
+            endReason = std::format("a video packet could not be read ({})",
+                                    AvError(result));
+            break;
         }
 
-        if (packet->stream_index != videoStream) {
+        if (!atEnd && packet->stream_index != videoStream) {
             av_packet_unref(packet);
             continue;
         }
 
-        result = avcodec_send_packet(decoder, packet);
+        // Drain delayed frames before looping, including very short clips.
+        result = avcodec_send_packet(decoder, atEnd ? nullptr : packet);
         av_packet_unref(packet);
-        if (result < 0) {
+        if (result < 0 && !atEnd) {
             continue;
         }
 
         while (avcodec_receive_frame(decoder, decoded) == 0) {
-            if (stopToken.stop_requested() || !SessionActive(session)) {
+            if (!sessionAlive()) {
                 break;
             }
 
@@ -838,9 +912,7 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
             const int decodedHeight = decoded->height;
             if (!VideoScaling::ApplyCenterCrop(decoded, contentRect.width,
                                                contentRect.height)) {
-                spdlog::error("FFmpeg could not center-crop a decoded frame");
-                cleanUp();
-                return false;
+                return fail("a decoded frame could not be cropped");
             }
 
             VideoScaling::EnsureColorMetadata(decoded);
@@ -859,34 +931,55 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                     static_cast<double>(timestamp - firstTimestamp) *
                     av_q2d(stream->time_base);
             }
+            const double frameDuration = decoded->duration > 0
+                ? decoded->duration * av_q2d(stream->time_base) : 1.0 / framesPerSecond;
+            lastFrameEndSeconds = std::max(0.0, presentationSeconds) + frameDuration;
 
-            const auto due =
-                playbackStart +
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                    std::chrono::duration<double>(
-                        std::max(0.0, presentationSeconds)));
-            while (!stopToken.stop_requested() && SessionActive(session) &&
-                   std::chrono::steady_clock::now() < due) {
-                if (!PlaybackGate::MayAdvance()) {
-                    const auto pauseStart = std::chrono::steady_clock::now();
-                    while (!stopToken.stop_requested() &&
-                           SessionActive(session) &&
-                           !PlaybackGate::MayAdvance()) {
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(10));
-                    }
-                    playbackStart +=
-                        std::chrono::steady_clock::now() - pauseStart;
+            if (needAnchor) {
+                anchorClock(presentationSeconds);
+                if (!sessionAlive()) {
                     break;
                 }
-                const auto remaining = due - std::chrono::steady_clock::now();
-                std::this_thread::sleep_for(
-                    std::min(remaining, std::chrono::steady_clock::duration(
-                                            std::chrono::milliseconds(5))));
             }
-            if (stopToken.stop_requested() || !SessionActive(session)) {
+
+            const auto dueTime = [&] {
+                return playbackStart +
+                       ToClockDuration(std::max(0.0, presentationSeconds));
+            };
+            while (sessionAlive() && Clock::now() < dueTime()) {
+                if (!PlaybackGate::MayAdvance()) {
+                    if (!waitWhilePaused()) {
+                        break;
+                    }
+                    continue;
+                }
+                const auto remaining = dueTime() - Clock::now();
+                std::this_thread::sleep_for(std::min(
+                    remaining, Clock::duration(std::chrono::milliseconds(5))));
+            }
+            if (!sessionAlive()) {
                 break;
             }
+
+            // Falling behind (a heavy codec, a busy CPU): skip scaling frames
+            // that are already stale so the picture catches up with the audio.
+            // The first frame of every pass is always shown, and so is at
+            // least one frame in every few, so progress stays visible.
+            if (presentedThisLoop &&
+                Clock::now() > dueTime() + ToClockDuration(frameDuration) &&
+                consecutiveDrops < kMaximumConsecutiveDroppedFrames) {
+                ++consecutiveDrops;
+                if (!loggedDroppedFrames) {
+                    loggedDroppedFrames = true;
+                    spdlog::warn(
+                        "Video decoding is falling behind its clock; late "
+                        "frames are being dropped. Consider a lower-resolution "
+                        "video or a lighter ScalingAlgorithm");
+                }
+                av_frame_unref(decoded);
+                continue;
+            }
+            consecutiveDrops = 0;
 
             std::shared_ptr<VideoFrame> frame;
             for (auto& candidate : framePool_) {
@@ -913,11 +1006,8 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                 frame->pixels.resize(static_cast<std::size_t>(frame->rowPitch) *
                                      frame->height);
             } catch (const std::bad_alloc&) {
-                spdlog::error(
-                    "Could not allocate a decoded main-menu video frame");
                 av_frame_unref(decoded);
-                cleanUp();
-                return false;
+                return fail("memory for a video frame could not be allocated");
             }
             // The frame pool is rebuilt between sessions. Newly grown vector
             // storage initializes the untouched aspect padding to black.
@@ -936,12 +1026,27 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
             outputFrame.color_range = AVCOL_RANGE_JPEG;
             VideoScaling::EnsureColorMetadata(&outputFrame);
             if (!converter.Scale(decoded, &outputFrame,
-                                 Config::ScalerAlgorithm())) {
+                                 Config::ScalerAlgorithm(),
+                                 Config::HdrToneMapping())) {
                 spdlog::warn("FFmpeg could not scale a decoded video frame: "
                              "{}",
                              converter.LastError());
                 av_frame_unref(decoded);
+                if (++consecutiveScaleFailures >=
+                    kMaximumConsecutiveScaleFailures) {
+                    return fail(std::format(
+                        "decoded frames cannot be converted for display ({})",
+                        converter.LastError()));
+                }
                 continue;
+            }
+            consecutiveScaleFailures = 0;
+            if (converter.HdrToneMapUnavailable() && !loggedScalingFallback) {
+                spdlog::warn(
+                    "This video is HDR but tone mapping is unavailable, so it "
+                    "is shown unconverted and may look dim: {}",
+                    converter.LastError());
+                loggedScalingFallback = true;
             }
             if (converter.FellBackToBicubic() && !loggedScalingFallback) {
                 spdlog::warn(
@@ -962,18 +1067,67 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                         : "unknown",
                     converter.UsedDirectCopy()
                         ? std::string_view("direct-copy")
+                    : converter.ToneMappingHdr()
+                        ? std::string_view("HDR tone-mapped (to SDR)")
                         : ScalingAlgorithmName(converter.ActiveAlgorithm()),
                     contentRect.x, contentRect.y, contentRect.width,
                     contentRect.height, outputWidth, outputHeight);
                 loggedScalingInfo = true;
             }
             frame->serial = nextFrameSerial_++;
-            latestFrame_.store(std::move(frame), std::memory_order_release);
+            frame->session = session;
+            {
+                std::scoped_lock lock(wakeMutex_);
+                if (SessionActive(session)) {
+                    latestFrame_.store(std::move(frame), std::memory_order_release);
+                    state_.store(State::Playing, std::memory_order_release);
+                    presentedThisLoop = true;
+                }
+            }
+            timeline->positionSeconds.store(std::max(0.0, presentationSeconds),
+                                            std::memory_order_release);
             av_frame_unref(decoded);
+        }
+        if (atEnd) {
+            if (!presentedThisLoop) {
+                endReason = "the video produced no displayable frames";
+                break;
+            }
+            // Hold the final frame for its duration. Without this, one-frame
+            // clips spin as fast as they can decode and loops run too quickly.
+            while (sessionAlive() &&
+                   Clock::now() < playbackStart + ToClockDuration(lastFrameEndSeconds)) {
+                if (!PlaybackGate::MayAdvance()) {
+                    if (!waitWhilePaused()) {
+                        break;
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            if (!sessionAlive()) break;
+            const std::int64_t seekTarget =
+                stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
+            if (av_seek_frame(format, videoStream, seekTarget, AVSEEK_FLAG_BACKWARD) < 0) {
+                endReason = "the video reached its end and could not loop";
+                break;
+            }
+            avcodec_flush_buffers(decoder);
+            firstTimestamp = AV_NOPTS_VALUE;
+            fallbackFrame = 0;
+            presentedThisLoop = false;
+            consecutiveDrops = 0;
+            lastFrameEndSeconds = 0.0;
+            needAnchor = true;
+            // Tell the audio thread so it restarts together with the picture.
+            timeline->loopGeneration.fetch_add(1, std::memory_order_acq_rel);
         }
     }
 
     spdlog::info("Stopped decoding main-menu session {}", session);
+    if (sessionAlive() && !endReason.empty()) {
+        return fail(std::move(endReason));
+    }
     cleanUp();
     return true;
 }

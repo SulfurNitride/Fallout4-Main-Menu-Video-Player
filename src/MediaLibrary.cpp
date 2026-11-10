@@ -60,57 +60,73 @@ std::vector<std::filesystem::path> MediaLibrary::ScanAudioSources() const
 std::vector<std::filesystem::path> MediaLibrary::ScanMatching(
     const bool audioSources) const
 {
-    std::vector<std::filesystem::path> videos;
+    return ScanWhere(
+        root_, recursive_, [audioSources](const std::filesystem::path& path) {
+            return audioSources ? IsAudioSourceSupported(path)
+                                : IsSupported(path);
+        });
+}
+
+std::vector<std::filesystem::path> MediaLibrary::ScanWhere(
+    const std::filesystem::path& root,
+    const bool recursive,
+    const std::function<bool(const std::filesystem::path&)>& predicate)
+{
+    std::vector<std::filesystem::path> files;
     std::error_code error;
-    if (!std::filesystem::is_directory(root_, error)) {
-        return videos;
+    if (!std::filesystem::is_directory(root, error)) {
+        return files;
     }
 
     const auto append = [&](const std::filesystem::directory_entry& entry) {
         std::error_code entryError;
-        if (entry.is_regular_file(entryError) &&
-            !entryError &&
-            (audioSources ?
-                 IsAudioSourceSupported(entry.path()) :
-                 IsSupported(entry.path()))) {
-            videos.push_back(entry.path().lexically_normal());
+        if (entry.is_regular_file(entryError) && !entryError &&
+            predicate(entry.path())) {
+            files.push_back(entry.path().lexically_normal());
         }
     };
 
-    if (recursive_) {
+    constexpr auto options =
+        std::filesystem::directory_options::skip_permission_denied;
+    if (recursive) {
         for (std::filesystem::recursive_directory_iterator iterator(
-                 root_,
-                 std::filesystem::directory_options::
-                     skip_permission_denied,
-                 error),
+                 root, options, error),
              end;
-             !error && iterator != end;
-             iterator.increment(error)) {
+             !error && iterator != end; iterator.increment(error)) {
             append(*iterator);
         }
     } else {
-        for (std::filesystem::directory_iterator iterator(
-                 root_,
-                 std::filesystem::directory_options::
-                     skip_permission_denied,
-                 error),
+        for (std::filesystem::directory_iterator iterator(root, options, error),
              end;
-             !error && iterator != end;
-             iterator.increment(error)) {
+             !error && iterator != end; iterator.increment(error)) {
             append(*iterator);
         }
     }
 
-    std::ranges::sort(videos, {}, [](const auto& path) {
+    std::ranges::sort(files, {}, [](const auto& path) {
         return ComparablePath(path);
     });
-    return videos;
+    return files;
+}
+
+std::string MediaLibrary::LowercaseExtension(const std::filesystem::path& path)
+{
+    const auto extension = path.extension().native();
+    std::string result;
+    result.reserve(extension.size());
+    for (const auto character : extension) {
+        const auto code = static_cast<std::uint32_t>(character);
+        result.push_back(code < 0x80
+                             ? static_cast<char>(std::tolower(
+                                   static_cast<unsigned char>(code)))
+                             : '\x01');
+    }
+    return result;
 }
 
 bool MediaLibrary::IsSupported(const std::filesystem::path& path)
 {
-    const std::string extension =
-        Lowercase(path.extension().string());
+    const std::string extension = LowercaseExtension(path);
     return std::ranges::find(kVideoExtensions, extension) !=
            kVideoExtensions.end();
 }
@@ -118,8 +134,7 @@ bool MediaLibrary::IsSupported(const std::filesystem::path& path)
 bool MediaLibrary::IsAudioSourceSupported(
     const std::filesystem::path& path)
 {
-    const std::string extension =
-        Lowercase(path.extension().string());
+    const std::string extension = LowercaseExtension(path);
     return extension == ".bk2" ||
            std::ranges::find(kAudioExtensions, extension) !=
                kAudioExtensions.end() ||

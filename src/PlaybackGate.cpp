@@ -1,13 +1,14 @@
 #include "PCH.h"
 
 #include "Config.h"
-#include "EngineSettings.h"
 #include "PlaybackGate.h"
 
 namespace PlaybackGate
 {
     namespace
     {
+        std::atomic<bool> borderlessMode{ false };
+        std::atomic<bool> userPaused{ false };
         HWND FindGameWindow()
         {
             struct Search
@@ -84,8 +85,21 @@ namespace PlaybackGate
         }
     } // namespace
 
+    void SetBorderlessMode(const bool enabled) noexcept
+    {
+        borderlessMode.store(enabled, std::memory_order_release);
+    }
+
+    void SetUserPaused(const bool paused) noexcept
+    {
+        userPaused.store(paused, std::memory_order_release);
+    }
+
     bool MayAdvance()
     {
+        if (userPaused.load(std::memory_order_acquire)) {
+            return false;
+        }
         enum class State
         {
             kForeground,
@@ -95,24 +109,24 @@ namespace PlaybackGate
         static std::atomic<State> previousState{ State::kForeground };
 
         const HWND gameWindow = GameWindow();
-        const bool falloutMinimized = gameWindow && IsIconic(gameWindow);
+        const bool gameMinimized = gameWindow && IsIconic(gameWindow);
         const HWND foreground = GetForegroundWindow();
         if (foreground) {
             DWORD processId = 0;
             GetWindowThreadProcessId(foreground, &processId);
-            if (processId == GetCurrentProcessId() && !falloutMinimized) {
+            if (processId == GetCurrentProcessId() && !gameMinimized) {
                 const State previous = previousState.exchange(
                     State::kForeground, std::memory_order_relaxed);
                 if (previous != State::kForeground) {
-                    spdlog::info("Fallout regained focus; playback active");
+                    spdlog::info("Game regained focus; playback active");
                 }
                 return true;
             }
         }
 
         const bool keepPlaying = Config::KeepPlayingWhenBorderless() &&
-                                 !falloutMinimized &&
-                                 (EngineSettings::IsBorderlessMode() ||
+                                 !gameMinimized &&
+                                 (borderlessMode.load(std::memory_order_acquire) ||
                                      IsBorderlessFullscreen(gameWindow));
         const State state =
             keepPlaying ? State::kBorderlessBackground : State::kPaused;
@@ -120,12 +134,12 @@ namespace PlaybackGate
             previousState.exchange(state, std::memory_order_relaxed);
         if (previous != state) {
             if (keepPlaying) {
-                spdlog::info("Fallout lost focus in borderless mode; "
+                spdlog::info("Game lost focus in borderless mode; "
                              "playback remains active");
-            } else if (falloutMinimized) {
-                spdlog::info("Fallout is minimized; main-menu playback paused");
+            } else if (gameMinimized) {
+                spdlog::info("Game is minimized; main-menu playback paused");
             } else {
-                spdlog::info("Fallout lost focus outside borderless mode; "
+                spdlog::info("Game lost focus outside borderless mode; "
                              "playback paused");
             }
         }

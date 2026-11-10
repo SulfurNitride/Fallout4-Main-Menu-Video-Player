@@ -1,0 +1,11 @@
+# 32-bit (x86) variant of the builder for the D3D9 games. It adds an x86 MSVC/Windows SDK
+# sysroot to the regular builder image. By default the sysroot is copied from an existing
+# image that already holds one at /opt/msvc; override MMVP_X86_SYSROOT_IMAGE, or splat one
+# yourself with `xwin --arch x86 --output /opt/msvc-x86` (see the llvm4msvc docs).
+ARG MMVP_BUILDER_IMAGE=localhost/main-menu-video-player-builder:latest
+ARG MMVP_X86_SYSROOT_IMAGE=fnv-display-tweaks-builder:latest
+FROM ${MMVP_X86_SYSROOT_IMAGE} AS sysroot
+FROM ${MMVP_BUILDER_IMAGE}
+COPY --from=sysroot /opt/msvc /opt/msvc-x86
+RUN test -d /opt/msvc-x86/sdk/lib/um/x86 && test -d /opt/msvc-x86/crt/lib/x86 \
+    && test -d /opt/msvc-x86/sdk/lib/ucrt/x86

@@ -3,6 +3,8 @@
 #include "MainMenuMedia.h"
 #include "MediaLibrary.h"
 
+#include <fstream>
+
 namespace MainMenuMedia
 {
     namespace
@@ -29,52 +31,11 @@ namespace MainMenuMedia
             return value;
         }
 
-        bool EqualsInsensitive(const std::wstring_view left,
-            const std::wstring_view right)
-        {
-            return std::ranges::equal(
-                left, right, [](const wchar_t a, const wchar_t b) {
-                    return std::towlower(a) == std::towlower(b);
-                });
-        }
-
         std::vector<std::filesystem::path> ScanBinkVideos(
             const std::filesystem::path& directory,
             const bool recursive)
         {
-            std::vector<std::filesystem::path> videos;
-            std::error_code error;
-            const auto append =
-                [&](const std::filesystem::directory_entry& entry) {
-                    std::error_code entryError;
-                    if (entry.is_regular_file(entryError) && !entryError &&
-                        IsBinkVideo(entry.path())) {
-                        videos.push_back(entry.path().lexically_normal());
-                    }
-                };
-            if (recursive) {
-                for (std::filesystem::recursive_directory_iterator
-                         iterator(directory,
-                             std::filesystem::directory_options::
-                                 skip_permission_denied,
-                             error),
-                    end;
-                    !error && iterator != end;
-                    iterator.increment(error)) {
-                    append(*iterator);
-                }
-            } else {
-                for (std::filesystem::directory_iterator iterator(directory,
-                         std::filesystem::directory_options::
-                             skip_permission_denied,
-                         error),
-                    end;
-                    !error && iterator != end;
-                    iterator.increment(error)) {
-                    append(*iterator);
-                }
-            }
-            return videos;
+            return MediaLibrary::ScanWhere(directory, recursive, &IsBinkVideo);
         }
     } // namespace
 
@@ -100,9 +61,98 @@ namespace MainMenuMedia
         return filename == "mainmenuloop.bk2";
     }
 
+    bool EqualsInsensitive(const std::wstring_view left,
+        const std::wstring_view right)
+    {
+        return std::ranges::equal(
+            left, right, [](const wchar_t a, const wchar_t b) {
+                return std::towlower(a) == std::towlower(b);
+            });
+    }
+
     bool IsBinkVideo(const std::filesystem::path& path)
     {
-        return Lowercase(path.extension().string()) == ".bk2";
+        return MediaLibrary::LowercaseExtension(path) == ".bk2";
+    }
+
+    std::optional<BinkHeaderInfo> ParseBinkHeader(
+        const std::span<const std::uint8_t> bytes) noexcept
+    {
+        // Bink 1 ("BIK") and Bink 2 ("KB2") share this layout: a three-letter
+        // signature and revision letter, then little-endian 32-bit fields.
+        constexpr std::size_t kWidthOffset{ 20 };
+        constexpr std::size_t kHeightOffset{ 24 };
+        constexpr std::size_t kMinimumSize{ 28 };
+        if (bytes.size() < kMinimumSize) {
+            return std::nullopt;
+        }
+        const bool bink1 =
+            bytes[0] == 'B' && bytes[1] == 'I' && bytes[2] == 'K';
+        const bool bink2 =
+            bytes[0] == 'K' && bytes[1] == 'B' && bytes[2] == '2';
+        if (!bink1 && !bink2) {
+            return std::nullopt;
+        }
+        const auto read32 = [&](const std::size_t offset) {
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                   (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
+                   (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
+                   (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
+        };
+        const BinkHeaderInfo info{ read32(kWidthOffset), read32(kHeightOffset) };
+        if (info.width == 0 || info.height == 0 || info.width > 16384 ||
+            info.height > 16384) {
+            return std::nullopt;
+        }
+        return info;
+    }
+
+    std::optional<BinkHeaderInfo> ReadBinkHeader(
+        const std::filesystem::path& path)
+    {
+        struct CachedHeader
+        {
+            std::filesystem::file_time_type modified;
+            std::uintmax_t size{ 0 };
+            std::optional<BinkHeaderInfo> info;
+        };
+        static std::mutex cacheMutex;
+        static std::unordered_map<std::string, CachedHeader> cache;
+
+        const std::string key = Utf8Path(path);
+        std::error_code error;
+        const auto modified = std::filesystem::last_write_time(path, error);
+        const bool hasModified = !error;
+        error.clear();
+        const auto size = std::filesystem::file_size(path, error);
+        const bool metadataValid = hasModified && !error;
+        if (metadataValid) {
+            std::scoped_lock lock(cacheMutex);
+            const auto found = cache.find(key);
+            if (found != cache.end() && found->second.modified == modified &&
+                found->second.size == size) {
+                return found->second.info;
+            }
+        }
+
+        std::array<std::uint8_t, 64> bytes{};
+        std::size_t count = 0;
+        {
+            std::ifstream file(path, std::ios::binary);
+            if (file) {
+                file.read(reinterpret_cast<char*>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()));
+                count = static_cast<std::size_t>(std::max<std::streamsize>(
+                    file.gcount(), 0));
+            }
+        }
+        const auto info =
+            ParseBinkHeader(std::span<const std::uint8_t>(bytes.data(), count));
+        if (metadataValid) {
+            std::scoped_lock lock(cacheMutex);
+            cache[key] = { modified, size, info };
+        }
+        return info;
     }
 
     std::string Utf8Path(const std::filesystem::path& path)
@@ -114,7 +164,8 @@ namespace MainMenuMedia
     std::vector<std::filesystem::path> ScanVideos(
         const std::filesystem::path& directory,
         const bool recursive,
-        const bool includeBink)
+        const bool includeBink,
+        const bool forceRefresh)
     {
         const auto normalized = directory.lexically_normal();
         const auto now = std::chrono::steady_clock::now();
@@ -128,7 +179,7 @@ namespace MainMenuMedia
                            catalog.includeBink == includeBink &&
                            now - catalog.lastScan < kCatalogLifetime;
                 });
-            if (cached != catalogs.end()) {
+            if (!forceRefresh && cached != catalogs.end()) {
                 return cached->videos;
             }
         }

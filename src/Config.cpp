@@ -1,15 +1,19 @@
 #include "PCH.h"
 
 #include "Config.h"
+#include "MainMenuMedia.h"
 
 namespace
 {
     bool enableNativeMainMenuBink{ true };
     bool keepPlayingWhenBorderless{ true };
     bool muteVanillaMenuMusic{ true };
+    bool playVideoAudio{ true };
     bool recursiveMediaScan{ true };
+    bool allowUnlistedRuntimes{ true };
     bool matchWindowAspect{ true };
     ScalingAlgorithm scalerAlgorithm{ ScalingAlgorithm::Bicubic };
+    bool hdrToneMapping{ true };
     std::filesystem::path mainMenuDirectory{
         "Data/MainMenuVideos"
     };
@@ -109,13 +113,26 @@ namespace
                                  buffer.data(),
                                  static_cast<DWORD>(buffer.size()),
                                  path.c_str());
-        if (_wcsicmp(buffer.data(), L"Spline36") == 0) {
-            return ScalingAlgorithm::Spline36;
+        struct Choice
+        {
+            const wchar_t* name;
+            ScalingAlgorithm algorithm;
+        };
+        constexpr Choice choices[]{
+            { L"Bicubic", ScalingAlgorithm::Bicubic },
+            { L"Spline36", ScalingAlgorithm::Spline36 },
+            { L"Lanczos", ScalingAlgorithm::Lanczos },
+            { L"Bilinear", ScalingAlgorithm::Bilinear },
+            { L"FastBilinear", ScalingAlgorithm::FastBilinear },
+            { L"Area", ScalingAlgorithm::Area },
+            { L"Point", ScalingAlgorithm::Point },
+        };
+        for (const auto& choice : choices) {
+            if (_wcsicmp(buffer.data(), choice.name) == 0) {
+                return choice.algorithm;
+            }
         }
-        if (_wcsicmp(buffer.data(), L"Bicubic") != 0) {
-            spdlog::warn(
-                "Unknown ScalingAlgorithm value; using Bicubic");
-        }
+        spdlog::warn("Unknown ScalingAlgorithm value; using Bicubic");
         return ScalingAlgorithm::Bicubic;
     }
 }
@@ -148,12 +165,22 @@ void Config::Load(const HMODULE module)
         path,
         L"MuteVanillaMenuMusic",
         true);
+    playVideoAudio = ReadBoolean(
+        path,
+        L"PlayVideoAudio",
+        true);
+    allowUnlistedRuntimes = ReadBoolean(
+        path,
+        L"AllowUnlistedRuntimes",
+        true);
     recursiveMediaScan = ReadBoolean(
         path,
         L"RecursiveMediaScan",
         true);
     matchWindowAspect = ReadBoolean(path, L"MatchWindowAspect", true);
     scalerAlgorithm = ReadScalingAlgorithm(path);
+    hdrToneMapping =
+        GetPrivateProfileIntW(L"Video", L"HdrToneMapping", 1, path.c_str()) != 0;
     mainMenuDirectory = ReadPath(
         path,
         L"MainMenuDirectory",
@@ -187,18 +214,21 @@ void Config::Load(const HMODULE module)
         path, L"MainMenuControls", L"VolumeStep", 0.1F, 0.01F, 1.0F);
     spdlog::info(
         "Configuration: EnableNativeMainMenuBink={}, "
-        "MuteVanillaMenuMusic={}, KeepPlayingWhenBorderless={}, "
-        "RecursiveMediaScan={}, MatchWindowAspect={}, ScalingAlgorithm={}",
+        "MuteVanillaMenuMusic={}, PlayVideoAudio={}, KeepPlayingWhenBorderless={}, "
+        "RecursiveMediaScan={}, MatchWindowAspect={}, ScalingAlgorithm={}, "
+        "HdrToneMapping={}",
         enableNativeMainMenuBink,
         muteVanillaMenuMusic,
+        playVideoAudio,
         keepPlayingWhenBorderless,
         recursiveMediaScan,
         matchWindowAspect,
-        ScalingAlgorithmName(scalerAlgorithm));
+        ScalingAlgorithmName(scalerAlgorithm),
+        hdrToneMapping);
     spdlog::info(
         "Media directories: main menu='{}', main-menu audio='{}'",
-        mainMenuDirectory.string(),
-        mainMenuAudioDirectory.string());
+        MainMenuMedia::Utf8Path(mainMenuDirectory),
+        MainMenuMedia::Utf8Path(mainMenuAudioDirectory));
     spdlog::info(
         "Main-menu controls: stop={}, next={}, volume up={}, "
         "volume down={}, next audio={}, toggle original audio={}, "
@@ -223,9 +253,19 @@ bool Config::KeepPlayingWhenBorderless() noexcept
     return keepPlayingWhenBorderless;
 }
 
+bool Config::PlayVideoAudio() noexcept
+{
+    return playVideoAudio;
+}
+
 bool Config::MuteVanillaMenuMusic() noexcept
 {
     return muteVanillaMenuMusic;
+}
+
+bool Config::AllowUnlistedRuntimes() noexcept
+{
+    return allowUnlistedRuntimes;
 }
 
 bool Config::RecursiveMediaScan() noexcept
@@ -241,6 +281,11 @@ bool Config::MatchWindowAspect() noexcept
 ScalingAlgorithm Config::ScalerAlgorithm() noexcept
 {
     return scalerAlgorithm;
+}
+
+bool Config::HdrToneMapping() noexcept
+{
+    return hdrToneMapping;
 }
 
 std::filesystem::path Config::MainMenuDirectory()

@@ -17,6 +17,37 @@ extern "C" {
 
 namespace VideoScaling
 {
+    namespace
+    {
+        // zscale resampling filter name for each user-facing algorithm.
+        const char* ZscaleFilterName(const ScalingAlgorithm algorithm) noexcept
+        {
+            switch (algorithm) {
+            case ScalingAlgorithm::Spline36:
+                return "spline36";
+            case ScalingAlgorithm::Bilinear:
+            case ScalingAlgorithm::FastBilinear:
+            case ScalingAlgorithm::Area: // zscale has no area filter
+                return "bilinear";
+            case ScalingAlgorithm::Point:
+                return "point";
+            case ScalingAlgorithm::Lanczos:
+                return "lanczos";
+            case ScalingAlgorithm::Bicubic:
+            default:
+                return "bicubic";
+            }
+        }
+
+        // Spline36 is a zscale-only filter, so the swscale fallback is Bicubic.
+        ScalingAlgorithm SwsAlgorithmFor(const ScalingAlgorithm requested) noexcept
+        {
+            return requested == ScalingAlgorithm::Spline36
+                       ? ScalingAlgorithm::Bicubic
+                       : requested;
+        }
+    } // namespace
+
     FrameScaler::~FrameScaler() { Reset(); }
 
     void FrameScaler::ResetBackend() noexcept
@@ -35,6 +66,8 @@ namespace VideoScaling
         ResetBackend();
         signature_ = {};
         fellBack_ = false;
+        hdrToneMapped_ = false;
+        hdrUnavailable_ = false;
         directCopy_ = false;
         active_ = ScalingAlgorithm::Bicubic;
         lastError_.clear();
@@ -52,42 +85,37 @@ namespace VideoScaling
         }
     }
 
-    bool FrameScaler::ConfigureBicubic(const Signature& signature)
+    bool FrameScaler::ConfigureSws(const Signature& signature,
+                                   const ScalingAlgorithm algorithm)
     {
-        sws_ = CreateAutoThreadedBicubicScaler(
+        sws_ = CreateAutoThreadedScaler(
             signature.inputWidth,
             signature.inputHeight,
             static_cast<AVPixelFormat>(signature.inputFormat),
             signature.outputWidth,
             signature.outputHeight,
-            static_cast<AVPixelFormat>(signature.outputFormat));
+            static_cast<AVPixelFormat>(signature.outputFormat),
+            algorithm);
         if (!sws_) {
-            lastError_ = "libswscale could not create the Bicubic scaler";
+            lastError_ = std::format("libswscale could not create the {} scaler",
+                                     ScalingAlgorithmName(algorithm));
             return false;
         }
-        active_ = ScalingAlgorithm::Bicubic;
+        active_ = algorithm;
         return true;
     }
 
-    bool FrameScaler::ConfigureSpline36(const Signature& signature)
+    bool FrameScaler::CreateGraphInput(const Signature& signature)
     {
-        if (signature.outputFormat != AV_PIX_FMT_BGRA) {
-            lastError_ = "zscale output must be BGRA";
-            return false;
-        }
-
         const AVFilter* buffer = avfilter_get_by_name("buffer");
-        const AVFilter* zscale = avfilter_get_by_name("zscale");
-        const AVFilter* format = avfilter_get_by_name("format");
-        const AVFilter* bufferSink = avfilter_get_by_name("buffersink");
-        if (!buffer || !zscale || !format || !bufferSink) {
-            lastError_ = "FFmpeg was built without the required zscale graph";
+        if (!buffer) {
+            lastError_ = "FFmpeg was built without the required filter graph";
             return false;
         }
 
         graph_ = avfilter_graph_alloc();
         if (!graph_) {
-            lastError_ = "FFmpeg could not allocate the zscale graph";
+            lastError_ = "FFmpeg could not allocate the filter graph";
             return false;
         }
         graph_->thread_type = AVFILTER_THREAD_SLICE;
@@ -95,13 +123,13 @@ namespace VideoScaling
 
         source_ = avfilter_graph_alloc_filter(graph_, buffer, "source");
         if (!source_) {
-            lastError_ = "FFmpeg could not allocate the zscale input";
+            lastError_ = "FFmpeg could not allocate the filter graph input";
             return false;
         }
 
         AVBufferSrcParameters* parameters = av_buffersrc_parameters_alloc();
         if (!parameters) {
-            lastError_ = "FFmpeg could not allocate zscale input parameters";
+            lastError_ = "FFmpeg could not allocate filter input parameters";
             return false;
         }
         parameters->format = signature.inputFormat;
@@ -119,53 +147,56 @@ namespace VideoScaling
             result = avfilter_init_str(source_, nullptr);
         }
         if (result < 0) {
-            SetError("FFmpeg could not initialize the zscale input", result);
+            SetError("FFmpeg could not initialize the filter graph input",
+                     result);
             return false;
         }
+        return true;
+    }
 
-        AVFilterContext* scaler = nullptr;
-        AVFilterContext* planarRgb = nullptr;
-        // The Bink 32-bit surface has no meaningful alpha channel. Keeping
-        // its zero alpha through zscale premultiplies the RGB channels to
-        // black, so scale opaque planar RGB and restore alpha at BGRA output.
-        result = avfilter_graph_create_filter(&planarRgb, format, "planar-rgb",
-                                              "pix_fmts=gbrp", nullptr,
-                                              graph_);
+    bool FrameScaler::AddFilter(AVFilterContext*& context,
+                                const char* const filterName,
+                                const char* const instanceName,
+                                const std::string& options)
+    {
+        const AVFilter* filter = avfilter_get_by_name(filterName);
+        if (!filter) {
+            lastError_ = std::format(
+                "FFmpeg was built without the '{}' filter", filterName);
+            return false;
+        }
+        const int result = avfilter_graph_create_filter(
+            &context, filter, instanceName,
+            options.empty() ? nullptr : options.c_str(), nullptr, graph_);
         if (result < 0) {
-            SetError("FFmpeg could not initialize planar RGB input", result);
+            SetError(std::format("FFmpeg could not initialize '{}'", filterName),
+                     result);
             return false;
         }
+        return true;
+    }
 
-        const std::string scalerOptions =
-            std::format("w={}:h={}:filter=spline36:dither=none",
-                        signature.outputWidth, signature.outputHeight);
-        result = avfilter_graph_create_filter(&scaler, zscale, "spline36",
-                                              scalerOptions.c_str(), nullptr,
-                                              graph_);
-        if (result < 0) {
-            SetError("FFmpeg could not initialize Spline36", result);
-            return false;
-        }
-
+    // Appends the BGRA output and sink to `chain`, links everything and
+    // configures the graph.
+    bool FrameScaler::FinishGraph(
+        const std::initializer_list<AVFilterContext*> chain)
+    {
         AVFilterContext* outputFormat = nullptr;
-        result = avfilter_graph_create_filter(&outputFormat, format, "bgra",
-                                              "pix_fmts=bgra", nullptr,
-                                              graph_);
-        if (result < 0) {
-            SetError("FFmpeg could not initialize BGRA output", result);
+        if (!AddFilter(outputFormat, "format", "bgra", "pix_fmts=bgra") ||
+            !AddFilter(sink_, "buffersink", "sink", {})) {
             return false;
         }
 
-        result = avfilter_graph_create_filter(&sink_, bufferSink, "sink",
-                                              nullptr, nullptr, graph_);
-        if (result >= 0) {
-            result = avfilter_link(source_, 0, planarRgb, 0);
+        int result = 0;
+        AVFilterContext* previous = nullptr;
+        for (AVFilterContext* link : chain) {
+            if (previous && result >= 0) {
+                result = avfilter_link(previous, 0, link, 0);
+            }
+            previous = link;
         }
         if (result >= 0) {
-            result = avfilter_link(planarRgb, 0, scaler, 0);
-        }
-        if (result >= 0) {
-            result = avfilter_link(scaler, 0, outputFormat, 0);
+            result = avfilter_link(previous, 0, outputFormat, 0);
         }
         if (result >= 0) {
             result = avfilter_link(outputFormat, 0, sink_, 0);
@@ -174,16 +205,86 @@ namespace VideoScaling
             result = avfilter_graph_config(graph_, nullptr);
         }
         if (result < 0) {
-            SetError("FFmpeg could not configure Spline36", result);
+            SetError("FFmpeg could not configure the filter graph", result);
             return false;
         }
 
         filtered_ = av_frame_alloc();
         if (!filtered_) {
-            lastError_ = "FFmpeg could not allocate the Spline36 output frame";
+            lastError_ = "FFmpeg could not allocate the filter output frame";
+            return false;
+        }
+        return true;
+    }
+
+    bool FrameScaler::ConfigureSpline36(const Signature& signature)
+    {
+        if (signature.outputFormat != AV_PIX_FMT_BGRA) {
+            lastError_ = "zscale output must be BGRA";
+            return false;
+        }
+        if (!CreateGraphInput(signature)) {
+            return false;
+        }
+
+        // The Bink 32-bit surface has no meaningful alpha channel. Keeping
+        // its zero alpha through zscale premultiplies the RGB channels to
+        // black, so scale opaque planar RGB and restore alpha at BGRA output.
+        AVFilterContext* planarRgb = nullptr;
+        AVFilterContext* scaler = nullptr;
+        if (!AddFilter(planarRgb, "format", "planar-rgb", "pix_fmts=gbrp") ||
+            !AddFilter(scaler, "zscale", "spline36",
+                       std::format("w={}:h={}:filter=spline36:dither=none",
+                                   signature.outputWidth,
+                                   signature.outputHeight)) ||
+            !FinishGraph({ source_, planarRgb, scaler })) {
             return false;
         }
         active_ = ScalingAlgorithm::Spline36;
+        return true;
+    }
+
+    // Tone maps PQ/HLG video to SDR in linear light, the standard FFmpeg
+    // recipe: to linear float, BT.2020 to BT.709 primaries, Hable tone map,
+    // then back to the BT.709 transfer curve as 8-bit RGB.
+    bool FrameScaler::ConfigureHdr(const Signature& signature)
+    {
+        if (signature.outputFormat != AV_PIX_FMT_BGRA) {
+            lastError_ = "HDR tone mapping output must be BGRA";
+            return false;
+        }
+        if (!CreateGraphInput(signature)) {
+            return false;
+        }
+
+        AVFilterContext* toLinear = nullptr;
+        AVFilterContext* linearFloat = nullptr;
+        AVFilterContext* primaries = nullptr;
+        AVFilterContext* primariesFloat = nullptr;
+        AVFilterContext* toneMap = nullptr;
+        AVFilterContext* toDisplay = nullptr;
+        AVFilterContext* displayRgb = nullptr;
+        if (!AddFilter(toLinear, "zscale", "hdr-linear",
+                       std::format("w={}:h={}:filter={}:t=linear:npl=100:"
+                                   "dither=none",
+                                   signature.outputWidth,
+                                   signature.outputHeight,
+                                   ZscaleFilterName(signature.requested))) ||
+            !AddFilter(linearFloat, "format", "hdr-float",
+                       "pix_fmts=gbrpf32le") ||
+            !AddFilter(primaries, "zscale", "hdr-primaries", "p=bt709") ||
+            !AddFilter(primariesFloat, "format", "hdr-float-2",
+                       "pix_fmts=gbrpf32le") ||
+            !AddFilter(toneMap, "tonemap", "hdr-tonemap",
+                       "tonemap=hable:desat=0") ||
+            !AddFilter(toDisplay, "zscale", "hdr-display",
+                       "t=bt709:dither=none") ||
+            !AddFilter(displayRgb, "format", "hdr-rgb", "pix_fmts=gbrp") ||
+            !FinishGraph({ source_, toLinear, linearFloat, primaries,
+                           primariesFloat, toneMap, toDisplay, displayRgb })) {
+            return false;
+        }
+        active_ = signature.requested;
         return true;
     }
 
@@ -192,8 +293,23 @@ namespace VideoScaling
         ResetBackend();
         signature_ = signature;
         fellBack_ = false;
+        hdrToneMapped_ = false;
+        hdrUnavailable_ = false;
         directCopy_ = false;
         lastError_.clear();
+
+        if (signature.toneMapHdr && VideoScaling::IsHdrTransfer(
+                                        signature.inputTransfer)) {
+            if (ConfigureHdr(signature)) {
+                configured_ = true;
+                hdrToneMapped_ = true;
+                return true;
+            }
+            const std::string hdrError = lastError_;
+            ResetBackend();
+            lastError_ = hdrError;
+            hdrUnavailable_ = true;
+        }
 
         if (signature.requested == ScalingAlgorithm::Spline36) {
             if (ConfigureSpline36(signature)) {
@@ -205,7 +321,7 @@ namespace VideoScaling
             lastError_ = splineError;
             fellBack_ = true;
         }
-        if (!ConfigureBicubic(signature)) {
+        if (!ConfigureSws(signature, SwsAlgorithmFor(signature.requested))) {
             ResetBackend();
             return false;
         }
@@ -213,35 +329,35 @@ namespace VideoScaling
         return true;
     }
 
-    bool FrameScaler::ScaleBicubic(AVFrame* source, AVFrame* destination)
+    bool FrameScaler::ScaleSws(AVFrame* source, AVFrame* destination)
     {
         const int result = sws_scale_frame(sws_, destination, source);
         if (result < 0) {
-            SetError("Bicubic scaling failed", result);
+            SetError("Scaling failed", result);
             return false;
         }
         return true;
     }
 
-    bool FrameScaler::ScaleSpline36(AVFrame* source, AVFrame* destination)
+    bool FrameScaler::ScaleGraph(AVFrame* source, AVFrame* destination)
     {
         int result = av_buffersrc_add_frame_flags(
             source_, source, AV_BUFFERSRC_FLAG_KEEP_REF);
         if (result < 0) {
-            SetError("Spline36 rejected the input frame", result);
+            SetError("The filter graph rejected the input frame", result);
             return false;
         }
 
         av_frame_unref(filtered_);
         result = av_buffersink_get_frame(sink_, filtered_);
         if (result < 0) {
-            SetError("Spline36 produced no output frame", result);
+            SetError("The filter graph produced no output frame", result);
             return false;
         }
         if (filtered_->format != destination->format ||
             filtered_->width != destination->width ||
             filtered_->height != destination->height) {
-            lastError_ = "Spline36 produced an unexpected output layout";
+            lastError_ = "The filter graph produced an unexpected output layout";
             return false;
         }
 
@@ -254,7 +370,8 @@ namespace VideoScaling
 
     bool FrameScaler::Scale(AVFrame* source,
                             AVFrame* destination,
-                            const ScalingAlgorithm requested)
+                            const ScalingAlgorithm requested,
+                            const bool toneMapHdr)
     {
         if (!source || !destination || source->width <= 0 ||
             source->height <= 0 || destination->width <= 0 ||
@@ -278,6 +395,7 @@ namespace VideoScaling
             .outputHeight = destination->height,
             .outputFormat = destination->format,
             .requested = requested,
+            .toneMapHdr = toneMapHdr,
         };
         if (source->width == destination->width &&
             source->height == destination->height &&
@@ -289,6 +407,8 @@ namespace VideoScaling
                 configured_ = true;
                 directCopy_ = true;
                 fellBack_ = false;
+                hdrToneMapped_ = false;
+                hdrUnavailable_ = false;
                 active_ = requested;
                 lastError_.clear();
             }
@@ -303,24 +423,31 @@ namespace VideoScaling
             }
         }
 
-        if (active_ == ScalingAlgorithm::Bicubic) {
-            return ScaleBicubic(source, destination);
+        if (!graph_) {
+            return ScaleSws(source, destination);
         }
-        if (ScaleSpline36(source, destination)) {
+        if (ScaleGraph(source, destination)) {
             return true;
         }
 
-        const std::string splineError = lastError_;
+        // The graph failed on a frame; keep playing with swscale instead.
+        const std::string graphError = lastError_;
+        const bool wasHdr = hdrToneMapped_;
         ResetBackend();
-        lastError_ = splineError;
-        fellBack_ = true;
+        lastError_ = graphError;
         signature_ = signature;
-        if (!ConfigureBicubic(signature)) {
+        hdrToneMapped_ = false;
+        if (wasHdr) {
+            hdrUnavailable_ = true;
+        } else {
+            fellBack_ = true;
+        }
+        if (!ConfigureSws(signature, SwsAlgorithmFor(requested))) {
             ResetBackend();
             return false;
         }
         configured_ = true;
-        return ScaleBicubic(source, destination);
+        return ScaleSws(source, destination);
     }
 
     ScalingAlgorithm FrameScaler::ActiveAlgorithm() const noexcept
@@ -333,6 +460,16 @@ namespace VideoScaling
     bool FrameScaler::FellBackToBicubic() const noexcept
     {
         return fellBack_;
+    }
+
+    bool FrameScaler::ToneMappingHdr() const noexcept
+    {
+        return hdrToneMapped_;
+    }
+
+    bool FrameScaler::HdrToneMapUnavailable() const noexcept
+    {
+        return hdrUnavailable_;
     }
 
     const std::string& FrameScaler::LastError() const noexcept

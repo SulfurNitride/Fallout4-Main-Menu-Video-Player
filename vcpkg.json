@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "main-menu-video-player",
-  "version-string": "0.2.2",
-  "supports": "windows & x64",
+  "version-string": "0.3.0",
+  "supports": "windows & (x86 | x64)",
   "dependencies": [
     {
       "name": "ffmpeg",

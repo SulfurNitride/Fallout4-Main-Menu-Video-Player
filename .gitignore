@@ -17,5 +17,7 @@
 /scripts/*
 !/scripts/build.sh
 !/scripts/container-build.sh
+!/scripts/build-x86.sh
+!/scripts/container-build-x86.sh
 __pycache__/
 *.pyc

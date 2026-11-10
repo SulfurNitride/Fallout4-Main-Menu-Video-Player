@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     MainMenuVideoPlayer
-    VERSION 0.2.2
+    VERSION 0.3.0
     LANGUAGES CXX RC
 )
 
@@ -13,10 +13,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # CMake's llvm-rc wrapper does not inherit clang-cl's /imsvc search paths.
 # Expose the SDK headers normally as well so version resources can preprocess.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(MMVP_MSVC_SDK "/opt/msvc-x86/sdk")
+    else()
+        set(MMVP_MSVC_SDK "/usr/share/msvc/sdk")
+    endif()
     include_directories(SYSTEM
-        "/usr/share/msvc/sdk/include/um"
-        "/usr/share/msvc/sdk/include/shared"
-        "/usr/share/msvc/sdk/include/winrt"
+        "${MMVP_MSVC_SDK}/include/um"
+        "${MMVP_MSVC_SDK}/include/shared"
+        "${MMVP_MSVC_SDK}/include/winrt"
     )
 endif()
 
@@ -32,23 +37,18 @@ find_library(SWSCALE_LIBRARY NAMES swscale REQUIRED)
 find_library(ZIMG_LIBRARY NAMES zimg REQUIRED)
 
 set(MMVP_CORE_SOURCES
+    src/AudioDecoder.cpp
+    src/AudioDecoder.h
     src/AudioOutput.cpp
     src/AudioOutput.h
-    src/BinkFrameCompositor.cpp
-    src/BinkFrameCompositor.h
-    src/BinkFrameScaler.cpp
-    src/BinkFrameScaler.h
-    src/BinkHook.cpp
-    src/BinkHook.h
     src/Config.cpp
     src/Config.h
-    src/EngineSettings.cpp
-    src/EngineSettings.h
-    src/F4SEMinimal.h
     src/FfmpegSupport.cpp
     src/FfmpegSupport.h
     src/FrameScaler.cpp
     src/FrameScaler.h
+    src/HelpCard.cpp
+    src/HelpCard.h
     src/InputRouter.cpp
     src/InputRouter.h
     src/Log.cpp
@@ -57,6 +57,8 @@ set(MMVP_CORE_SOURCES
     src/MainMenuMedia.h
     src/MediaLibrary.cpp
     src/MediaLibrary.h
+    src/MenuPlayback.cpp
+    src/MenuPlayback.h
     src/PlaybackGate.cpp
     src/PlaybackGate.h
     src/ScalingAlgorithm.h
@@ -91,7 +93,6 @@ target_link_libraries(mmvp_core
     PUBLIC
         spdlog::spdlog
     PRIVATE
-        minhook::minhook
         ${AVFORMAT_LIBRARY}
         ${AVCODEC_LIBRARY}
         ${AVFILTER_LIBRARY}
@@ -101,6 +102,7 @@ target_link_libraries(mmvp_core
         ${ZIMG_LIBRARY}
         bcrypt
         crypt32
+        gdi32
         mfplat
         mfuuid
         ncrypt
@@ -124,6 +126,27 @@ if(MSVC)
     )
 endif()
 
+# The Fallout 4 and Skyrim adapters target x64 engines. The 32-bit D3D9 games (New Vegas,
+# Fallout 3, Oblivion) build only the shared core and its smoke tests for now.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+# Fallout's Bink adapter is separate from the shared Windows media player.
+add_library(mmvp_fallout4 STATIC
+    src/BinkFrameCompositor.cpp
+    src/BinkFrameCompositor.h
+    src/BinkFrameScaler.cpp
+    src/BinkFrameScaler.h
+    src/BinkHook.cpp
+    src/BinkHook.h
+    src/EngineSettings.cpp
+    src/EngineSettings.h
+    src/F4SEMinimal.h
+)
+target_link_libraries(mmvp_fallout4 PUBLIC mmvp_core PRIVATE minhook::minhook)
+target_precompile_headers(mmvp_fallout4 PRIVATE src/PCH.h)
+if(MSVC)
+    target_compile_options(mmvp_fallout4 PRIVATE /W4 /permissive- /EHsc /utf-8)
+endif()
+
 function(add_mmvp_variant target runtime_define output_suffix)
     set(variant_sources src/Plugin.cpp cmake/version.rc)
 
@@ -140,7 +163,7 @@ function(add_mmvp_variant target runtime_define output_suffix)
         MMVP_VERSION_MINOR=${PROJECT_VERSION_MINOR}
         MMVP_VERSION_PATCH=${PROJECT_VERSION_PATCH}
     )
-    target_link_libraries(${target} PRIVATE mmvp_core)
+    target_link_libraries(${target} PRIVATE mmvp_fallout4)
     set_target_properties(${target} PROPERTIES
         OUTPUT_NAME "MainMenuVideoPlayer-${output_suffix}"
         PREFIX ""
@@ -162,6 +185,130 @@ endfunction()
 add_mmvp_variant(MainMenuVideoPlayerOG MMVP_RUNTIME_OG OG)
 add_mmvp_variant(MainMenuVideoPlayerNG MMVP_RUNTIME_NG NG)
 add_mmvp_variant(MainMenuVideoPlayerAE MMVP_RUNTIME_AE AE)
+
+add_library(MainMenuVideoPlayerSkyrim SHARED
+    src/skyrim/Plugin.cpp
+    src/skyrim/Runtime.h
+    src/skyrim/SKSEMinimal.h
+    src/skyrim/AddressLibrary.cpp
+    src/skyrim/AddressLibrary.h
+    src/skyrim/Renderer.cpp
+    src/skyrim/Renderer.h
+    cmake/version.rc
+)
+target_precompile_headers(MainMenuVideoPlayerSkyrim PRIVATE src/PCH.h)
+target_compile_definitions(MainMenuVideoPlayerSkyrim PRIVATE
+    MMVP_SKYRIM=1
+    MMVP_VERSION="${PROJECT_VERSION}"
+    MMVP_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    MMVP_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    MMVP_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+)
+target_link_libraries(MainMenuVideoPlayerSkyrim PRIVATE
+    mmvp_core minhook::minhook d3d11 d3dcompiler gdi32
+)
+set_target_properties(MainMenuVideoPlayerSkyrim PROPERTIES
+    OUTPUT_NAME "MainMenuVideoPlayer-Skyrim" PREFIX ""
+)
+if(MSVC)
+    target_compile_options(MainMenuVideoPlayerSkyrim PRIVATE /W4 /permissive- /EHsc /utf-8)
+endif()
+
+add_executable(mmvp_skyrim_runtime_smoke EXCLUDE_FROM_ALL
+    tools/SkyrimRuntimeSmoke.cpp src/skyrim/AddressLibrary.cpp
+)
+target_include_directories(mmvp_skyrim_runtime_smoke PRIVATE src)
+
+endif()
+
+add_executable(mmvp_media_smoke EXCLUDE_FROM_ALL tools/MediaSmoke.cpp)
+target_precompile_headers(mmvp_media_smoke PRIVATE src/PCH.h)
+target_link_libraries(mmvp_media_smoke PRIVATE mmvp_core)
+if(MSVC)
+    target_compile_options(mmvp_media_smoke PRIVATE /utf-8)
+endif()
+
+add_executable(mmvp_menu_smoke EXCLUDE_FROM_ALL tools/MenuPlaybackSmoke.cpp)
+target_precompile_headers(mmvp_menu_smoke PRIVATE src/PCH.h)
+target_link_libraries(mmvp_menu_smoke PRIVATE mmvp_core)
+if(MSVC)
+    target_compile_options(mmvp_menu_smoke PRIVATE /utf-8)
+endif()
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+add_executable(mmvp_skyrim_renderer_smoke EXCLUDE_FROM_ALL
+    tools/SkyrimRendererSmoke.cpp src/skyrim/Renderer.cpp
+)
+target_include_directories(mmvp_skyrim_renderer_smoke PRIVATE src)
+target_precompile_headers(mmvp_skyrim_renderer_smoke PRIVATE src/PCH.h)
+target_link_libraries(mmvp_skyrim_renderer_smoke PRIVATE spdlog::spdlog d3d11 d3dcompiler gdi32 user32)
+if(MSVC)
+    target_compile_options(mmvp_skyrim_renderer_smoke PRIVATE /utf-8)
+endif()
+
+set(SKYRIM_PACKAGE "${CMAKE_BINARY_DIR}/package-skyrim")
+set(SKYRIM_ARCHIVE "${CMAKE_BINARY_DIR}/MainMenuVideoPlayer-Skyrim-${PROJECT_VERSION}.zip")
+add_custom_target(package_skyrim
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${SKYRIM_PACKAGE}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/package/skyrim" "${SKYRIM_PACKAGE}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:MainMenuVideoPlayerSkyrim>"
+        "${SKYRIM_PACKAGE}/SKSE/Plugins/MainMenuVideoPlayer.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${SKYRIM_PACKAGE}/LICENSE"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
+        "${SKYRIM_PACKAGE}/THIRD_PARTY_NOTICES.txt"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/licenses" "${SKYRIM_PACKAGE}/licenses"
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${SKYRIM_PACKAGE}"
+        "${CMAKE_COMMAND}" -E tar cf "${SKYRIM_ARCHIVE}" --format=zip --
+        SKSE MainMenuVideos MainMenuAudio README.md LICENSE THIRD_PARTY_NOTICES.txt licenses
+    DEPENDS MainMenuVideoPlayerSkyrim
+    BYPRODUCTS "${SKYRIM_ARCHIVE}"
+    VERBATIM
+)
+
+endif()
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+add_library(MainMenuVideoPlayerOblivion SHARED
+    src/oblivion/Plugin.cpp
+    src/oblivion/MenuMusic.cpp
+    src/oblivion/MenuMusic.h
+    src/oblivion/OBSEMinimal.h
+    cmake/version.rc
+)
+target_precompile_headers(MainMenuVideoPlayerOblivion PRIVATE src/PCH.h)
+target_compile_definitions(MainMenuVideoPlayerOblivion PRIVATE
+    MMVP_OBLIVION=1
+    MMVP_VERSION="${PROJECT_VERSION}"
+    MMVP_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    MMVP_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    MMVP_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+)
+target_link_libraries(MainMenuVideoPlayerOblivion PRIVATE mmvp_core minhook::minhook)
+set_target_properties(MainMenuVideoPlayerOblivion PROPERTIES
+    OUTPUT_NAME "MainMenuVideoPlayer-Oblivion" PREFIX ""
+)
+if(MSVC)
+    target_compile_options(MainMenuVideoPlayerOblivion PRIVATE /W4 /permissive- /EHsc /utf-8)
+endif()
+set(OBLIVION_PACKAGE "${CMAKE_BINARY_DIR}/package-oblivion")
+set(OBLIVION_ARCHIVE "${CMAKE_BINARY_DIR}/MainMenuVideoPlayer-Oblivion-${PROJECT_VERSION}.zip")
+add_custom_target(package_oblivion
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${OBLIVION_PACKAGE}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/package/oblivion" "${OBLIVION_PACKAGE}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:MainMenuVideoPlayerOblivion>"
+        "${OBLIVION_PACKAGE}/OBSE/Plugins/MainMenuVideoPlayer.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${OBLIVION_PACKAGE}/LICENSE"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
+        "${OBLIVION_PACKAGE}/THIRD_PARTY_NOTICES.txt"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/licenses" "${OBLIVION_PACKAGE}/licenses"
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${OBLIVION_PACKAGE}"
+        "${CMAKE_COMMAND}" -E tar cf "${OBLIVION_ARCHIVE}" --format=zip --
+        OBSE MainMenuVideos MainMenuAudio README.md LICENSE THIRD_PARTY_NOTICES.txt licenses
+    DEPENDS MainMenuVideoPlayerOblivion
+    BYPRODUCTS "${OBLIVION_ARCHIVE}"
+    VERBATIM
+)
+endif()
 
 add_executable(mmvp_decode_smoke EXCLUDE_FROM_ALL
     tools/DecodeSmoke.cpp
@@ -278,6 +425,7 @@ target_link_libraries(mmvp_audio_smoke PRIVATE
     ws2_32
 )
 
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
 set(PACKAGE_ROOT "${CMAKE_BINARY_DIR}/package")
 set(PACKAGE_INSTALLER "${PACKAGE_ROOT}/installer")
 set(PACKAGE_COMMON "${CMAKE_SOURCE_DIR}/package/common")
@@ -343,3 +491,4 @@ add_custom_target(package_mod
     COMMENT "Packaging the OG, NG, and AE DLLs in one FOMOD"
     VERBATIM
 )
+endif()

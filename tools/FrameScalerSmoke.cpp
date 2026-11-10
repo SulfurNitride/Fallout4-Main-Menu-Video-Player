@@ -182,20 +182,141 @@ namespace
     }
 }
 
+    // A PQ (HDR10) horizontal luma ramp in 10-bit BT.2020 YUV.
+    bool RunHdrToneMap()
+    {
+        constexpr int inputWidth = 320;
+        constexpr int inputHeight = 180;
+        constexpr int outputWidth = 160;
+        constexpr int outputHeight = 90;
+
+        std::vector<std::uint8_t> input(static_cast<std::size_t>(
+            av_image_get_buffer_size(AV_PIX_FMT_YUV420P10LE, inputWidth,
+                                     inputHeight, 1)));
+        AVFrame source{};
+        source.format = AV_PIX_FMT_YUV420P10LE;
+        source.width = inputWidth;
+        source.height = inputHeight;
+        if (av_image_fill_arrays(source.data, source.linesize, input.data(),
+                                 AV_PIX_FMT_YUV420P10LE, inputWidth,
+                                 inputHeight, 1) < 0) {
+            return false;
+        }
+        for (int y = 0; y < inputHeight; ++y) {
+            auto* row = reinterpret_cast<std::uint16_t*>(
+                source.data[0] + y * source.linesize[0]);
+            for (int x = 0; x < inputWidth; ++x) {
+                row[x] = static_cast<std::uint16_t>(
+                    64 + x * (844 - 64) / inputWidth);
+            }
+        }
+        for (int plane = 1; plane <= 2; ++plane) {
+            for (int y = 0; y < inputHeight / 2; ++y) {
+                auto* row = reinterpret_cast<std::uint16_t*>(
+                    source.data[plane] + y * source.linesize[plane]);
+                for (int x = 0; x < inputWidth / 2; ++x) {
+                    row[x] = 512;
+                }
+            }
+        }
+        source.color_primaries = AVCOL_PRI_BT2020;
+        source.color_trc = AVCOL_TRC_SMPTE2084;
+        source.colorspace = AVCOL_SPC_BT2020_NCL;
+        source.color_range = AVCOL_RANGE_MPEG;
+
+        const auto run = [&](const bool toneMap, std::vector<std::uint8_t>& out,
+                             bool& toneMapped, bool& unavailable) {
+            out.assign(static_cast<std::size_t>(outputWidth) * outputHeight * 4,
+                       kUnwritten);
+            AVFrame destination{};
+            destination.format = AV_PIX_FMT_BGRA;
+            destination.width = outputWidth;
+            destination.height = outputHeight;
+            destination.data[0] = out.data();
+            destination.linesize[0] = outputWidth * 4;
+            AVFrame copy = source;
+            VideoScaling::FrameScaler scaler;
+            const bool ok = scaler.Scale(&copy, &destination,
+                                         ScalingAlgorithm::Bicubic, toneMap);
+            toneMapped = scaler.ToneMappingHdr();
+            unavailable = scaler.HdrToneMapUnavailable();
+            if (!ok) {
+                std::printf("HDR scale failed: %s\n",
+                            scaler.LastError().c_str());
+            }
+            return ok;
+        };
+
+        std::vector<std::uint8_t> mapped;
+        std::vector<std::uint8_t> unmapped;
+        bool mappedFlag = false;
+        bool unavailable = false;
+        bool unmappedFlag = false;
+        bool ignored = false;
+        if (!run(true, mapped, mappedFlag, unavailable) ||
+            !run(false, unmapped, unmappedFlag, ignored)) {
+            return false;
+        }
+        if (unavailable) {
+            std::puts("HDR tone mapping was unavailable in this FFmpeg build");
+            return false;
+        }
+        if (!mappedFlag || unmappedFlag) {
+            std::puts("HDR tone mapping flags are wrong");
+            return false;
+        }
+        if (mapped == unmapped ||
+            std::ranges::all_of(mapped, [](const std::uint8_t value) {
+                return value == kUnwritten;
+            })) {
+            std::puts("HDR tone mapping did not change or fill the output");
+            return false;
+        }
+        // The ramp must stay monotonic from dark to bright after mapping.
+        const auto green = [&](const int x) {
+            return mapped[(outputHeight / 2 * outputWidth + x) * 4 + 1];
+        };
+        if (!(green(8) < green(outputWidth / 2) &&
+              green(outputWidth / 2) <= green(outputWidth - 8) &&
+              mapped[3] == 255)) {
+            std::puts("HDR tone mapped ramp is not monotonic or not opaque");
+            return false;
+        }
+        return true;
+    }
+
 int main()
 {
     std::uint64_t bicubicHash = 0;
     std::uint64_t splineHash = 0;
+    std::uint64_t bilinearHash = 0;
+    std::uint64_t fastBilinearHash = 0;
+    std::uint64_t pointHash = 0;
+    std::uint64_t areaHash = 0;
+    std::uint64_t lanczosHash = 0;
     if (!RunScale(ScalingAlgorithm::Bicubic, bicubicHash) ||
         !RunScale(ScalingAlgorithm::Spline36, splineHash) ||
-        !RunDirectCopy() || !RunZeroAlphaBgraScale() ||
-        bicubicHash == splineHash) {
+        !RunScale(ScalingAlgorithm::Bilinear, bilinearHash) ||
+        !RunScale(ScalingAlgorithm::FastBilinear, fastBilinearHash) ||
+        !RunScale(ScalingAlgorithm::Point, pointHash) ||
+        !RunScale(ScalingAlgorithm::Area, areaHash) ||
+        !RunScale(ScalingAlgorithm::Lanczos, lanczosHash) ||
+        !RunDirectCopy() || !RunZeroAlphaBgraScale() || !RunHdrToneMap() ||
+        bicubicHash == splineHash || bicubicHash == bilinearHash ||
+        bicubicHash == pointHash || bicubicHash == lanczosHash) {
         std::puts("frame scaler smoke test failed");
         return 1;
     }
-    std::printf("ok Bicubic=%016llx Spline36=%016llx "
-                "direct-copy=yes zero-alpha-BGRA=yes\n",
+    std::printf("ok Bicubic=%016llx Spline36=%016llx Bilinear=%016llx "
+                "FastBilinear=%016llx Point=%016llx Area=%016llx "
+                "Lanczos=%016llx direct-copy=yes zero-alpha-BGRA=yes "
+                "hdr-tonemap=yes\n",
                 static_cast<unsigned long long>(bicubicHash),
-                static_cast<unsigned long long>(splineHash));
+                static_cast<unsigned long long>(splineHash),
+                static_cast<unsigned long long>(bilinearHash),
+                static_cast<unsigned long long>(fastBilinearHash),
+                static_cast<unsigned long long>(pointHash),
+                static_cast<unsigned long long>(areaHash),
+                static_cast<unsigned long long>(lanczosHash));
     return 0;
 }

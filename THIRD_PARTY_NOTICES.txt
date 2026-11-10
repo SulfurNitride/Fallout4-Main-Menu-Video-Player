@@ -15,3 +15,18 @@ noncommercial Fallout 4 mod. Bink Video is a trademark of Epic Games Tools
 
 The project's source and build scripts provide the material needed to rebuild
 and relink the plugin with compatible versions of its open-source libraries.
+
+Skyrim integration references
+----------------------------
+
+The Skyrim adapter uses ABI declarations documented by SKSE64 and engine
+addresses/layouts researched in CommonLibSSE, CommonLibSSE-NG, and
+powerofthree's Main Menu Video. These projects are not linked into this plugin;
+MMVP implements its own bounded Address Library reader and D3D11 renderer.
+
+- SKSE64: https://skse.silverlock.org/
+- CommonLibSSE: https://github.com/powerof3/CommonLibSSE
+- CommonLibSSE-NG: https://github.com/CharmedBaryon/CommonLibSSE-NG
+- Main Menu Video: https://github.com/powerof3/MainMenuVideo
+
+The Skyrim package does not contain the Fallout 4 Bink carrier described above.

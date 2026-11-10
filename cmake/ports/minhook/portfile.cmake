@@ -28,6 +28,21 @@ vcpkg_from_github(
         fix-usage.patch
 )
 
+# 32-bit MinHook calls the MSVC __movsb/__stosb intrinsics without declaring them, which
+# clang-cl rejects as an implicit declaration. Declare them from <intrin.h>.
+if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
+    foreach(_file "src/trampoline.c" "src/hde/hde32.c")
+        # These sources start with a UTF-8 BOM, which must not end up after the include.
+        file(READ "${SOURCE_PATH}/${_file}" _bom HEX LIMIT 3)
+        if(_bom STREQUAL "efbbbf")
+            file(READ "${SOURCE_PATH}/${_file}" _contents OFFSET 3)
+        else()
+            file(READ "${SOURCE_PATH}/${_file}" _contents)
+        endif()
+        file(WRITE "${SOURCE_PATH}/${_file}" "#include <intrin.h>\n${_contents}")
+    endforeach()
+endif()
+
 vcpkg_cmake_configure(SOURCE_PATH "${SOURCE_PATH}")
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(CONFIG_PATH lib/minhook)

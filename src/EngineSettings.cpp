@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "EngineSettings.h"
+#include "PlaybackGate.h"
 
 namespace
 {
@@ -289,6 +290,7 @@ bool EngineSettings::Apply()
     if (Setting* setting = FindSetting(
             Collection(prefSingletonOffset), "bBorderless:Display")) {
         borderlessMode.store(setting->value.boolean, std::memory_order_release);
+        PlaybackGate::SetBorderlessMode(setting->value.boolean);
         spdlog::info("Detected live Fallout borderless mode: {}",
             setting->value.boolean);
     } else {
