@@ -276,3 +276,133 @@ jobs:
         with:
           path: ${{ runner.temp }}\vcpkg-binary-cache
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'cmake/ports/**', 'cmake/triplets/x64-windows-static-md.cmake') }}
+
+  # Oblivion is a 32-bit game, so its plugin needs a separate x86 build.
+  build-oblivion:
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check out pinned vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout $env:VCPKG_COMMIT
+          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}\vcpkg-binary-cache
+          key: vcpkg-x86-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'cmake/ports/**', 'cmake/triplets/x86-windows-static-md.cmake') }}
+          restore-keys: |
+            vcpkg-x86-${{ runner.os }}-
+
+      - name: Configure
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\vcpkg-binary-cache,readwrite
+        run: |
+          New-Item -ItemType Directory -Force `
+            -Path "${{ runner.temp }}\vcpkg-binary-cache" | Out-Null
+          cmake -S . -B build\x86-ci `
+            -G "Visual Studio 17 2022" -A Win32 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:GITHUB_WORKSPACE\vcpkg\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_APPLOCAL_DEPS=OFF `
+            -DVCPKG_OVERLAY_PORTS="$env:GITHUB_WORKSPACE\cmake\ports" `
+            -DVCPKG_OVERLAY_TRIPLETS="$env:GITHUB_WORKSPACE\cmake\triplets" `
+            -DVCPKG_TARGET_TRIPLET=x86-windows-static-md
+
+      - name: Build smoke executables
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\vcpkg-binary-cache,readwrite
+        run: |
+          cmake --build build\x86-ci `
+            --config Release `
+            --target mmvp_decode_smoke mmvp_layout_smoke mmvp_scaler_smoke mmvp_menu_smoke `
+            --parallel
+
+      - name: Run aspect-layout smoke test
+        shell: pwsh
+        run: .\build\x86-ci\Release\mmvp_layout_smoke.exe
+
+      - name: Run scaler smoke test
+        shell: pwsh
+        run: .\build\x86-ci\Release\mmvp_scaler_smoke.exe
+
+      - name: Run menu playback smoke test
+        shell: pwsh
+        run: .\build\x86-ci\Release\mmvp_menu_smoke.exe .\tools\fixtures\menu-smoke.mp4
+
+      - name: Build Oblivion package
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\vcpkg-binary-cache,readwrite
+        run: |
+          cmake --build build\x86-ci `
+            --config Release `
+            --target package_oblivion `
+            --parallel
+
+      - name: Validate package
+        shell: pwsh
+        run: |
+          $archive = Get-Item build\x86-ci\MainMenuVideoPlayer-Oblivion-*.zip
+          $expanded = Join-Path $env:RUNNER_TEMP "mmvp-oblivion-package"
+          Expand-Archive -Path $archive.FullName -DestinationPath $expanded
+          foreach ($relativePath in @(
+            "OBSE\Plugins\MainMenuVideoPlayer.dll",
+            "OBSE\Plugins\MainMenuVideoPlayer.ini",
+            "Video\Map loop.bik", "Video\Oblivion iv logo.bik",
+            "MainMenuVideos\README.txt", "MainMenuAudio\README.txt",
+            "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt",
+            "licenses\FFmpeg-LGPL-2.1.txt", "licenses\dav1d-BSD-2-Clause.txt"
+          )) {
+            if (-not (Test-Path (Join-Path $expanded $relativePath) -PathType Leaf)) {
+              throw "Missing Oblivion package file: $relativePath"
+            }
+          }
+          $unexpected = Get-ChildItem $expanded -Recurse -File |
+            Where-Object { $_.Extension -in ".esp", ".esm", ".bk2", ".swf" }
+          if ($unexpected -or (Test-Path (Join-Path $expanded "F4SE")) -or
+              (Test-Path (Join-Path $expanded "SKSE"))) {
+            throw "Unexpected game plugin, BK2, SWF or other-game files in Oblivion package"
+          }
+
+          $version = (Select-String -Path CMakeLists.txt -Pattern '^\s*VERSION (\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
+          $dll = Get-Item (Join-Path $expanded "OBSE\Plugins\MainMenuVideoPlayer.dll")
+          if ($dll.VersionInfo.FileVersion -ne "$version.0") {
+            throw "Wrong Oblivion DLL version: $($dll.VersionInfo.FileVersion), expected $version.0"
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Filter dumpbin.exe -Recurse -File |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe was not found" }
+          $headers = (& $dumpbin.FullName /nologo /headers $dll.FullName 2>&1) -join "`n"
+          if ($headers -notmatch "14C machine \(x86\)") { throw "Oblivion DLL is not 32-bit" }
+          $exports = (& $dumpbin.FullName /nologo /exports $dll.FullName 2>&1) -join "`n"
+          foreach ($symbol in @("OBSEPlugin_Query", "OBSEPlugin_Load")) {
+            if ($exports -notmatch "\b$symbol\b") { throw "Missing Oblivion export: $symbol" }
+          }
+
+      - name: Upload Oblivion package
+        if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: MainMenuVideoPlayer-Oblivion
+          path: build/x86-ci/package-oblivion/
+          if-no-files-found: error
+
+      - name: Save vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}\vcpkg-binary-cache
+          key: vcpkg-x86-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'cmake/ports/**', 'cmake/triplets/x86-windows-static-md.cmake') }}
