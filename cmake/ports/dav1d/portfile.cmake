@@ -3,8 +3,17 @@
 # built on Linux as native: Meson then links its test program with the host linker and tries to
 # run it. This replaces only the configure step with one that passes a cross file built from the
 # triplet's toolchain (the flags vcpkg detects from it), compiling through bin/clang-cl.
+# On a Windows host (CI) the upstream port works as is, so it is used unchanged.
 set(_upstream_port "${VCPKG_ROOT_DIR}/ports/dav1d")
 file(READ "${_upstream_port}/portfile.cmake" _portfile)
+if(CMAKE_HOST_WIN32)
+    set(_patched_portfile "${CURRENT_BUILDTREES_DIR}/mmvp-portfile.cmake")
+    string(REPLACE "\${CMAKE_CURRENT_LIST_DIR}" "${_upstream_port}" _portfile "${_portfile}")
+    file(WRITE "${_patched_portfile}" "${_portfile}")
+    set(CURRENT_PORT_DIR "${_upstream_port}")
+    include("${_patched_portfile}")
+    return()
+endif()
 string(REPLACE "vcpkg_configure_meson(" "mmvp_configure_meson_cross(" _portfile "${_portfile}")
 string(REPLACE "\${CMAKE_CURRENT_LIST_DIR}" "${_upstream_port}" _portfile "${_portfile}")
 
