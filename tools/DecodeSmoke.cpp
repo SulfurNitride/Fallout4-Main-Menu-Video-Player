@@ -78,7 +78,10 @@ int wmain(int argc, wchar_t** argv)
     }
 
     const AVCodecParameters* parameters = format->streams[stream]->codecpar;
-    const AVCodec* codec = avcodec_find_decoder(parameters->codec_id);
+    // Same choice as FfmpegSupport::FindDecoder: native AV1 is hardware-only, dav1d decodes it.
+    const AVCodec* codec = parameters->codec_id == AV_CODEC_ID_AV1
+        ? avcodec_find_decoder_by_name("libdav1d") : nullptr;
+    if (!codec) codec = avcodec_find_decoder(parameters->codec_id);
     if (!codec) {
         std::puts("no decoder");
         avformat_close_input(&format);

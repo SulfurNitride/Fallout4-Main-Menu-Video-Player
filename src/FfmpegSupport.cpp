@@ -36,6 +36,10 @@ namespace FfmpegSupport
 
     const AVCodec* FindDecoder(const AVCodecParameters* parameters)
     {
+        // FFmpeg's native AV1 decoder only drives hardware decoding; software decoding is dav1d's.
+        if (parameters->codec_id == AV_CODEC_ID_AV1) {
+            if (const AVCodec* dav1d = avcodec_find_decoder_by_name("libdav1d")) return dav1d;
+        }
         return avcodec_find_decoder(parameters->codec_id);
     }
 } // namespace FfmpegSupport

@@ -135,8 +135,8 @@ screens (load/new game, quit to menu) are unchanged.
 
 Current deliberate limits:
 
-- Software decoding/scaling; no hardware decoder integration or HDR tone-map UI.
-- Center-crop fill, looping and manual next; no fit/stretch selector, playback
+- Software decoding/scaling under Proton; D3D11VA/D3D12VA/DXVA2 on Windows is untested.
+- Fit (default) or center-crop fill, looping and manual next; no stretch mode, playback
   chance, automatic playlist advance or play-once mode yet.
 - No Skyrim BK2 video integration. Bink 1 for the x86 games remains separate work.
 - Video restarts after a render-size change. Media probing can briefly block the

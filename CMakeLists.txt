@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     MainMenuVideoPlayer
-    VERSION 0.3.0
+    VERSION 0.3.1
     LANGUAGES CXX RC
 )
 
@@ -35,6 +35,8 @@ find_library(AVUTIL_LIBRARY NAMES avutil REQUIRED)
 find_library(SWRESAMPLE_LIBRARY NAMES swresample REQUIRED)
 find_library(SWSCALE_LIBRARY NAMES swscale REQUIRED)
 find_library(ZIMG_LIBRARY NAMES zimg REQUIRED)
+# Software AV1 decoding for libavcodec (FFmpeg's native AV1 decoder is hardware-only).
+find_library(DAV1D_LIBRARY NAMES dav1d REQUIRED)
 
 set(MMVP_CORE_SOURCES
     src/AudioDecoder.cpp
@@ -47,6 +49,8 @@ set(MMVP_CORE_SOURCES
     src/FfmpegSupport.h
     src/FrameScaler.cpp
     src/FrameScaler.h
+    src/HardwareDecoder.cpp
+    src/HardwareDecoder.h
     src/HelpCard.cpp
     src/HelpCard.h
     src/InputRouter.cpp
@@ -100,6 +104,7 @@ target_link_libraries(mmvp_core
         ${SWRESAMPLE_LIBRARY}
         ${SWSCALE_LIBRARY}
         ${ZIMG_LIBRARY}
+        ${DAV1D_LIBRARY}
         bcrypt
         crypt32
         gdi32
@@ -297,13 +302,20 @@ add_custom_target(package_oblivion
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/package/oblivion" "${OBLIVION_PACKAGE}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:MainMenuVideoPlayerOblivion>"
         "${OBLIVION_PACKAGE}/OBSE/Plugins/MainMenuVideoPlayer.dll"
+    # Black 3840x2160 60 fps Bink 1 carrier (the Fallout 4 one is also Bink 1) for the intro logo and
+    # the menu loop: the menu's textures take the movie's size, and the logo's timing its frame rate.
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${OBLIVION_PACKAGE}/Video"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/package/common/Video/MainMenuLoop.bk2"
+        "${OBLIVION_PACKAGE}/Video/Map loop.bik"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/package/common/Video/MainMenuLoop.bk2"
+        "${OBLIVION_PACKAGE}/Video/Oblivion iv logo.bik"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${OBLIVION_PACKAGE}/LICENSE"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
         "${OBLIVION_PACKAGE}/THIRD_PARTY_NOTICES.txt"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/licenses" "${OBLIVION_PACKAGE}/licenses"
     COMMAND "${CMAKE_COMMAND}" -E chdir "${OBLIVION_PACKAGE}"
         "${CMAKE_COMMAND}" -E tar cf "${OBLIVION_ARCHIVE}" --format=zip --
-        OBSE MainMenuVideos MainMenuAudio README.md LICENSE THIRD_PARTY_NOTICES.txt licenses
+        OBSE Video MainMenuVideos MainMenuAudio README.md LICENSE THIRD_PARTY_NOTICES.txt licenses
     DEPENDS MainMenuVideoPlayerOblivion
     BYPRODUCTS "${OBLIVION_ARCHIVE}"
     VERBATIM
@@ -358,6 +370,7 @@ target_link_libraries(mmvp_scaler_smoke PRIVATE
     ${SWRESAMPLE_LIBRARY}
     ${SWSCALE_LIBRARY}
     ${ZIMG_LIBRARY}
+    ${DAV1D_LIBRARY}
     bcrypt
     crypt32
     mfplat
@@ -391,6 +404,7 @@ target_link_libraries(mmvp_decode_smoke PRIVATE
     ${SWRESAMPLE_LIBRARY}
     ${SWSCALE_LIBRARY}
     ${ZIMG_LIBRARY}
+    ${DAV1D_LIBRARY}
     bcrypt
     crypt32
     mfplat
@@ -403,6 +417,22 @@ target_link_libraries(mmvp_decode_smoke PRIVATE
     ws2_32
 )
 
+# Decode and scale throughput, measured separately (not run by the smoke tests).
+add_executable(mmvp_decode_benchmark EXCLUDE_FROM_ALL
+    tools/DecodeBenchmark.cpp
+    tools/SmokePath.h
+    src/FrameScaler.cpp
+    src/VideoScaling.cpp
+)
+get_target_property(MMVP_DECODE_SMOKE_INCLUDES mmvp_decode_smoke INCLUDE_DIRECTORIES)
+get_target_property(MMVP_DECODE_SMOKE_LIBS mmvp_decode_smoke LINK_LIBRARIES)
+get_target_property(MMVP_DECODE_SMOKE_OPTIONS mmvp_decode_smoke COMPILE_OPTIONS)
+target_include_directories(mmvp_decode_benchmark PRIVATE ${MMVP_DECODE_SMOKE_INCLUDES})
+target_link_libraries(mmvp_decode_benchmark PRIVATE ${MMVP_DECODE_SMOKE_LIBS})
+if(MMVP_DECODE_SMOKE_OPTIONS)
+    target_compile_options(mmvp_decode_benchmark PRIVATE ${MMVP_DECODE_SMOKE_OPTIONS})
+endif()
+
 add_executable(mmvp_audio_smoke EXCLUDE_FROM_ALL
     tools/AudioDecodeSmoke.cpp
     tools/SmokePath.h
@@ -413,6 +443,7 @@ target_link_libraries(mmvp_audio_smoke PRIVATE
     ${AVCODEC_LIBRARY}
     ${AVUTIL_LIBRARY}
     ${SWRESAMPLE_LIBRARY}
+    ${DAV1D_LIBRARY}
     bcrypt
     crypt32
     mfplat

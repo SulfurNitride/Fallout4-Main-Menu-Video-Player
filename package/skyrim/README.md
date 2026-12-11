@@ -46,7 +46,8 @@ playback is not included in this Skyrim build.
 
 MP4, MKV, AVI, MOV, WebM, WMV, and MPEG containers are accepted. Actual playback
 depends on the codec inside the file. Decoding and scaling currently run on the
-CPU. Videos fill the menu frame with centered cropping; Bicubic, Spline36,
+CPU. Videos are fitted to the menu frame with black bars if their shape differs
+(`VideoFit=Fill` crops to fill instead); Bicubic, Spline36,
 Lanczos, Bilinear, FastBilinear, Area and Point resizing are configurable
 (Bilinear and FastBilinear are lighter, for slower CPUs), and HDR videos are tone mapped to SDR. Changing the render
 resolution restarts the video. A video that cannot be played is skipped, with the

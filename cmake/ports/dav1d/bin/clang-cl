@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Meson passes source files first. On Linux their absolute paths (e.g. /opt/vcpkg/...) look like
+# clang-cl options (/o<file>), so move existing source files after "--", as CMake does.
+set -euo pipefail
+options=()
+sources=()
+for arg in "$@"; do
+    case "$arg" in
+        /*.c|/*.cc|/*.cpp|/*.cxx|/*.C)
+            if [[ -f "$arg" ]]; then sources+=("$arg"); else options+=("$arg"); fi ;;
+        *) options+=("$arg") ;;
+    esac
+done
+if ((${#sources[@]})); then
+    exec /usr/bin/clang-cl "${options[@]}" -- "${sources[@]}"
+fi
+exec /usr/bin/clang-cl "${options[@]}"

@@ -1,0 +1,19 @@
+{
+  "name": "dav1d",
+  "version": "1.5.4",
+  "port-version": 1,
+  "description": "dav1d AV1 decoder, configured as a Meson cross build for Windows targets built on Linux",
+  "homepage": "https://code.videolan.org/videolan/dav1d",
+  "license": "BSD-2-Clause AND ISC",
+  "supports": "!(windows & x86 & !static)",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake-get-vars",
+      "host": true
+    },
+    {
+      "name": "vcpkg-tool-meson",
+      "host": true
+    }
+  ]
+}

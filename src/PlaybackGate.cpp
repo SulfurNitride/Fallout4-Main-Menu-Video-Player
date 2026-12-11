@@ -9,6 +9,7 @@ namespace PlaybackGate
     {
         std::atomic<bool> borderlessMode{ false };
         std::atomic<bool> userPaused{ false };
+        std::atomic<bool> enginePaused{ false };
         HWND FindGameWindow()
         {
             struct Search
@@ -95,9 +96,15 @@ namespace PlaybackGate
         userPaused.store(paused, std::memory_order_release);
     }
 
+    void SetEnginePaused(const bool paused) noexcept
+    {
+        enginePaused.store(paused, std::memory_order_release);
+    }
+
     bool MayAdvance()
     {
-        if (userPaused.load(std::memory_order_acquire)) {
+        if (userPaused.load(std::memory_order_acquire) ||
+            enginePaused.load(std::memory_order_acquire)) {
             return false;
         }
         enum class State

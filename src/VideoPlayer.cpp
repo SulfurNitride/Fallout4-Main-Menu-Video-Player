@@ -5,14 +5,18 @@
 #include "Config.h"
 #include "FfmpegSupport.h"
 #include "FrameScaler.h"
+#include "HardwareDecoder.h"
 #include "MainMenuMedia.h"
 #include "PlaybackGate.h"
 #include "VideoPlayer.h"
 #include "VideoScaling.h"
 
+#include <deque>
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 }
 
@@ -20,7 +24,6 @@ namespace
 {
     using Clock = std::chrono::steady_clock;
     using FfmpegSupport::AvError;
-    using FfmpegSupport::FindDecoder;
     using FfmpegSupport::FindVideoStream;
     using FfmpegSupport::Utf8Path;
 
@@ -347,9 +350,25 @@ void VideoPlayer::ReleaseAudioEngine()
 
 std::shared_ptr<const VideoFrame> VideoPlayer::GetLatestFrame() const
 {
-    const auto frame = latestFrame_.load(std::memory_order_acquire);
-    return frame && frame->session == session_.load(std::memory_order_acquire)
-               ? frame : nullptr;
+    auto frame = latestFrame_.load(std::memory_order_acquire);
+    if (!frame || frame->session != session_.load(std::memory_order_acquire)) return nullptr;
+
+    pickup_.requests.fetch_add(1, std::memory_order_relaxed);
+    if (pickup_.lastSerial.exchange(frame->serial, std::memory_order_relaxed) != frame->serial) {
+        pickup_.newFrames.fetch_add(1, std::memory_order_relaxed);
+        const std::int64_t now = Clock::now().time_since_epoch().count();
+        const std::int64_t previous =
+            pickup_.lastNewFrameTicks.exchange(now, std::memory_order_relaxed);
+        if (previous != 0) {
+            const std::int64_t gap = now - previous;
+            std::int64_t longest = pickup_.longestGapTicks.load(std::memory_order_relaxed);
+            while (gap > longest &&
+                   !pickup_.longestGapTicks.compare_exchange_weak(
+                       longest, gap, std::memory_order_relaxed)) {
+            }
+        }
+    }
+    return frame;
 }
 
 VideoPlayer::State VideoPlayer::GetState() const noexcept
@@ -717,7 +736,27 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
     const auto timeline = std::make_shared<PlaybackTimeline>();
     std::jthread audioWorker;
 
+    // Decode-ahead: a producer thread decodes into this queue so that slow
+    // stretches of video (and the rewind at a loop) are absorbed instead of
+    // making frames late. A null entry marks the end of a pass.
+    struct DecodedQueue
+    {
+        std::mutex mutex;
+        std::deque<AVFrame*> frames;
+        std::size_t capacity{ 1 };
+        bool finished{ false };  // The producer stopped; `error` says why, if it failed.
+        std::string error;
+        std::atomic<std::uint32_t> decodedCount{ 0 };
+    } queue;
+    std::jthread producer;
+
     const auto cleanUp = [&] {
+        if (producer.joinable()) {
+            producer.request_stop();
+            producer.join();
+        }
+        for (AVFrame* queued : queue.frames) av_frame_free(&queued);
+        queue.frames.clear();
         converter.Reset();
         av_frame_free(&decoded);
         av_packet_free(&packet);
@@ -755,32 +794,21 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
         return fail("the file contains no video stream");
     }
     const AVCodecParameters* parameters = format->streams[videoStream]->codecpar;
-    const AVCodec* codec = FindDecoder(parameters);
-    if (!codec) {
-        return fail(std::format(
-            "no decoder for the '{}' video codec is available",
-            avcodec_get_name(parameters->codec_id)));
+    const int softwareThreads = static_cast<int>(Config::DecoderThreads());
+    HardwareDecoder::Decoder video;
+    std::string openError;
+    if (!HardwareDecoder::Open(parameters, Config::VideoHardwareDecoding(), softwareThreads,
+            video, openError)) {
+        return fail(std::move(openError));
     }
-
-    spdlog::info("Opening {} decoder for video stream {}", codec->name,
-                 videoStream);
-
-    decoder = avcodec_alloc_context3(codec);
-    if (!decoder) {
-        return fail("FFmpeg could not allocate a video decoder");
-    }
-
-    result = avcodec_parameters_to_context(decoder, parameters);
-    if (result >= 0) {
-        decoder->thread_count = 4;
-        decoder->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
-        result = avcodec_open2(decoder, codec, nullptr);
-    }
-    // Some codecs expose their dimensions only after decoding a packet.
-    // Validate the decoded AVFrame when cropping, not this initial context.
-    if (result < 0) {
-        return fail(std::format("the '{}' decoder could not start ({})",
-                                codec->name, AvError(result)));
+    decoder = video.context;
+    if (video.api.empty()) {
+        spdlog::info("Opened {} software decoder for video stream {} ({} threads)",
+            video.codec->name, videoStream,
+            softwareThreads ? std::to_string(softwareThreads) : "automatic");
+    } else {
+        spdlog::info("Opened {} decoder for video stream {} with {} hardware decoding",
+            video.codec->name, videoStream, video.api);
     }
 
     packet = av_packet_alloc();
@@ -793,7 +821,7 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
     const AVRational guessedRate = av_guess_frame_rate(format, stream, nullptr);
     const double framesPerSecond =
         guessedRate.num > 0 && guessedRate.den > 0 ? av_q2d(guessedRate) : 30.0;
-    spdlog::info("Opened {} decoder: {}x{}, {:.3f} FPS", codec->name,
+    spdlog::info("Opened {} decoder: {}x{}, {:.3f} FPS", video.codec->name,
                  decoder->width, decoder->height, framesPerSecond);
 
     const std::uint32_t outputWidth = request.outputWidth;
@@ -830,6 +858,82 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
     bool loggedScalingInfo = false;
     bool loggedScalingFallback = false;
     bool loggedDroppedFrames = false;
+
+    // Playback report, logged every kReportInterval while the video plays and
+    // once more when it stops. "Game" figures count the frames the game took.
+    constexpr auto kReportInterval = std::chrono::seconds(10);
+    struct ReportWindow
+    {
+        Clock::time_point start{ Clock::now() };
+        std::uint32_t decoded{ 0 };
+        std::uint32_t shown{ 0 };
+        std::uint32_t dropped{ 0 };
+        Clock::duration convertTotal{};
+        Clock::duration convertLongest{};
+        Clock::duration lateLongest{};
+        std::size_t lowestBuffered{ std::numeric_limits<std::size_t>::max() };
+    };
+    ReportWindow window;
+    std::uint64_t totalShown = 0;
+    std::uint64_t totalDropped = 0;
+    std::uint64_t totalGameFrames = 0;
+    double totalSeconds = 0.0;
+    const auto resetPickup = [&] {
+        pickup_.requests.store(0, std::memory_order_relaxed);
+        pickup_.newFrames.store(0, std::memory_order_relaxed);
+        pickup_.longestGapTicks.store(0, std::memory_order_relaxed);
+        pickup_.lastNewFrameTicks.store(0, std::memory_order_relaxed);
+    };
+    resetPickup();
+    const auto milliseconds = [](const Clock::duration value) {
+        return std::chrono::duration<double, std::milli>(value).count();
+    };
+    const auto report = [&](const bool final) {
+        const double seconds =
+            std::chrono::duration<double>(Clock::now() - window.start).count();
+        const std::uint32_t requests = pickup_.requests.exchange(0, std::memory_order_relaxed);
+        const std::uint32_t gameFrames = pickup_.newFrames.exchange(0, std::memory_order_relaxed);
+        const auto longestGap =
+            Clock::duration(pickup_.longestGapTicks.exchange(0, std::memory_order_relaxed));
+        const std::uint32_t decodedFrames = queue.decodedCount.exchange(0, std::memory_order_relaxed);
+        std::size_t capacity = 0;
+        {
+            std::scoped_lock lock(queue.mutex);
+            capacity = queue.capacity;
+        }
+        if (seconds >= 1.0 && (decodedFrames > 0 || window.shown > 0)) {
+            totalShown += window.shown;
+            totalDropped += window.dropped;
+            totalGameFrames += gameFrames;
+            totalSeconds += seconds;
+            spdlog::info(
+                "Playback over the last {:.1f} s: video {:.1f} FPS, decoded {:.1f} FPS, "
+                "converted {:.1f} FPS ({} late frames dropped), conversion {:.1f} ms average / "
+                "{:.1f} ms slowest, latest frame {:.1f} ms behind its time, decode-ahead buffer "
+                "at least {}/{} frames; game took {:.1f} new frames/s ({:.1f} requests/s), "
+                "longest wait for a new frame {:.1f} ms",
+                seconds, framesPerSecond, decodedFrames / seconds, window.shown / seconds,
+                window.dropped,
+                window.shown ? milliseconds(window.convertTotal) / window.shown : 0.0,
+                milliseconds(window.convertLongest), milliseconds(window.lateLongest),
+                window.lowestBuffered == std::numeric_limits<std::size_t>::max()
+                    ? 0 : window.lowestBuffered,
+                capacity, gameFrames / seconds, requests / seconds, milliseconds(longestGap));
+        }
+        if (final && totalSeconds > 0.0) {
+            spdlog::info(
+                "Playback summary over {:.1f} s: video {:.1f} FPS, converted {:.1f} FPS on "
+                "average, {} late frames dropped ({:.1f}%), game took {:.1f} new frames/s",
+                totalSeconds, framesPerSecond, totalShown / totalSeconds, totalDropped,
+                100.0 * static_cast<double>(totalDropped) /
+                    static_cast<double>(std::max<std::uint64_t>(1, totalShown + totalDropped)),
+                totalGameFrames / totalSeconds);
+        }
+        window = ReportWindow{};
+    };
+    const auto maybeReport = [&] {
+        if (Clock::now() - window.start >= kReportInterval) report(false);
+    };
     bool presentedThisLoop = false;
     int consecutiveDrops = 0;
     int consecutiveScaleFailures = 0;
@@ -841,10 +945,13 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
             return true;
         }
         const auto pauseStart = Clock::now();
+        report(false);  // Paused time is left out of the report.
         while (sessionAlive() && !PlaybackGate::MayAdvance()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         playbackStart += Clock::now() - pauseStart;
+        window = ReportWindow{};
+        resetPickup();
         return sessionAlive();
     };
 
@@ -878,44 +985,260 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
         firstAnchor = false;
     };
 
+    const auto seekToStart = [&] {
+        const std::int64_t seekTarget =
+            stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
+        return av_seek_frame(format, videoStream, seekTarget, AVSEEK_FLAG_BACKWARD) >= 0;
+    };
+
+    // Sizes the queue from the first decoded frame: DecodeAheadFrames, but no
+    // more than a third of the free address space (32-bit Oblivion without the
+    // 4 GB patch has little) or of the free RAM (64-bit games have plenty of
+    // address space, but an 8K or 4:4:4 video can be 100-200 MB a frame), and
+    // at least one frame.
+    const auto sizeQueue = [&](const AVFrame* first) {
+        const int bytes = av_image_get_buffer_size(
+            static_cast<AVPixelFormat>(first->format), first->width, first->height, 1);
+        const std::uint64_t frameBytes = bytes > 0 ? static_cast<std::uint64_t>(bytes) : 1;
+        const std::uint32_t requested = Config::DecodeAheadFrames();
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        std::uint64_t affordable = requested;
+        bool limitedByRam = false;
+        std::uint64_t freeBytes = 0;
+        if (::GlobalMemoryStatusEx(&memory)) {
+            limitedByRam = memory.ullAvailPhys < memory.ullAvailVirtual;
+            freeBytes = std::min(memory.ullAvailVirtual, memory.ullAvailPhys);
+            affordable = freeBytes / 3 / frameBytes;
+        }
+        const std::size_t capacity =
+            static_cast<std::size_t>(std::max<std::uint64_t>(1, std::min<std::uint64_t>(requested, affordable)));
+        {
+            std::scoped_lock lock(queue.mutex);
+            queue.capacity = capacity;
+        }
+        const double mebibytes = static_cast<double>(capacity * frameBytes) / (1024.0 * 1024.0);
+        if (capacity < requested) {
+            spdlog::warn(
+                "Decode-ahead buffer reduced to {} frames (~{:.0f} MiB, {:.0f} ms of video) from "
+                "DecodeAheadFrames={}: only {} MiB of {} is free{}",
+                capacity, mebibytes, 1000.0 * capacity / framesPerSecond, requested,
+                freeBytes >> 20, limitedByRam ? "RAM" : "address space",
+                !limitedByRam && sizeof(void*) == 4 ? " (apply the 4GB patch to the game)" : "");
+        } else {
+            spdlog::info("Decode-ahead buffer: {} frames (~{:.0f} MiB, {:.0f} ms of video)",
+                capacity, mebibytes, 1000.0 * capacity / framesPerSecond);
+        }
+    };
+
+    // Producer: reads and decodes ahead of the clock into `queue`.
+    producer = std::jthread([&](std::stop_token producerStop) {
+        const auto producing = [&] { return !producerStop.stop_requested() && sessionAlive(); };
+        std::string error;
+        bool decodedAnyFrame = false;
+        bool decodedThisPass = false;
+        bool sized = false;
+        AVFrame* received = av_frame_alloc();
+        if (!received) error = "FFmpeg could not allocate decoding resources";
+
+        // Hardware decoding that fails before its first frame (the GPU lacks
+        // this codec or profile, or the driver refuses) restarts in software.
+        const auto fallBackToSoftware = [&](const std::string_view why) {
+            spdlog::warn("{} hardware decoding failed ({}); decoding in software instead",
+                video.api, why);
+            avcodec_free_context(&decoder);
+            video.context = nullptr;
+            if (!HardwareDecoder::OpenSoftware(parameters, softwareThreads, video, error)) {
+                return false;
+            }
+            decoder = video.context;
+            if (!seekToStart()) {
+                error = "the video could not be restarted for software decoding";
+                return false;
+            }
+            spdlog::info("Opened {} software decoder ({} threads)", video.codec->name,
+                softwareThreads ? std::to_string(softwareThreads) : "automatic");
+            return true;
+        };
+        const auto hardwareUnproven = [&] { return !video.api.empty() && !decodedAnyFrame; };
+
+        // Waits for room, then hands the frame (or end marker) to the consumer.
+        const auto push = [&](AVFrame* item) {
+            for (;;) {
+                {
+                    std::scoped_lock lock(queue.mutex);
+                    if (queue.frames.size() < queue.capacity || !item) {
+                        queue.frames.push_back(item);
+                        return true;
+                    }
+                }
+                if (!producing()) {
+                    av_frame_free(&item);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        };
+
+        while (received && producing()) {
+            int readResult = av_read_frame(format, packet);
+            const bool atEnd = readResult == AVERROR_EOF;
+            if (readResult < 0 && !atEnd) {
+                error = std::format("a video packet could not be read ({})", AvError(readResult));
+                break;
+            }
+            if (!atEnd && packet->stream_index != videoStream) {
+                av_packet_unref(packet);
+                continue;
+            }
+
+            // Drain delayed frames before looping, including very short clips.
+            int sendResult = avcodec_send_packet(decoder, atEnd ? nullptr : packet);
+            av_packet_unref(packet);
+            if (sendResult < 0 && sendResult != AVERROR_EOF && hardwareUnproven()) {
+                if (!fallBackToSoftware(AvError(sendResult))) break;
+                continue;
+            }
+            if (sendResult < 0 && !atEnd) continue;
+
+            int receiveResult = 0;
+            bool stopped = false;
+            while ((receiveResult = avcodec_receive_frame(decoder, received)) == 0) {
+                decodedAnyFrame = true;
+                decodedThisPass = true;
+                queue.decodedCount.fetch_add(1, std::memory_order_relaxed);
+                AVFrame* item = av_frame_alloc();
+                if (!item) {
+                    error = "FFmpeg could not allocate a decoded frame";
+                    stopped = true;
+                    break;
+                }
+                if (received->hw_frames_ctx) {
+                    // GPU decoders have a fixed set of surfaces; queued frames
+                    // must live in system memory.
+                    std::string downloadError;
+                    if (!HardwareDecoder::Download(received, item, downloadError)) {
+                        av_frame_free(&item);
+                        error = std::format(
+                            "a decoded frame could not be copied from the GPU ({})", downloadError);
+                        stopped = true;
+                        break;
+                    }
+                    av_frame_unref(received);
+                } else {
+                    av_frame_move_ref(item, received);
+                }
+                if (!sized) {
+                    sizeQueue(item);
+                    sized = true;
+                }
+                if (!push(item)) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (stopped) break;
+            if (receiveResult < 0 && receiveResult != AVERROR(EAGAIN) &&
+                receiveResult != AVERROR_EOF && hardwareUnproven()) {
+                if (!fallBackToSoftware(AvError(receiveResult))) break;
+                continue;
+            }
+            if (atEnd) {
+                if (!decodedThisPass && hardwareUnproven()) {
+                    if (!fallBackToSoftware("it produced no frames")) break;
+                    continue;
+                }
+                if (!decodedThisPass) {
+                    error = "the video produced no displayable frames";
+                    break;
+                }
+                // The consumer holds the last frame and restarts its clock at
+                // this marker; meanwhile the next pass is already decoding.
+                if (!push(nullptr)) break;
+                if (!seekToStart()) {
+                    error = "the video reached its end and could not loop";
+                    break;
+                }
+                avcodec_flush_buffers(decoder);
+                decodedThisPass = false;
+            }
+        }
+        av_frame_free(&received);
+        std::scoped_lock lock(queue.mutex);
+        queue.finished = true;
+        queue.error = std::move(error);
+    });
+
+    // Consumer: shows each decoded frame at its time. The buffer level is only
+    // reported once it has filled; before that it is simply still filling.
+    bool bufferFilled = false;
     while (sessionAlive()) {
         if (!waitWhilePaused()) {
             break;
         }
 
-        result = av_read_frame(format, packet);
-        const bool atEnd = result == AVERROR_EOF;
-        if (result < 0 && !atEnd) {
-            endReason = std::format("a video packet could not be read ({})",
-                                    AvError(result));
-            break;
+        AVFrame* item = nullptr;
+        bool haveItem = false;
+        bool producerFinished = false;
+        {
+            std::scoped_lock lock(queue.mutex);
+            if (!queue.frames.empty()) {
+                item = queue.frames.front();
+                queue.frames.pop_front();
+                haveItem = true;
+                if (queue.frames.size() + 1 >= queue.capacity) bufferFilled = true;
+                if (bufferFilled) {
+                    window.lowestBuffered = std::min(window.lowestBuffered, queue.frames.size());
+                }
+            } else if (queue.finished) {
+                producerFinished = true;
+                endReason = queue.error;
+            }
         }
-
-        if (!atEnd && packet->stream_index != videoStream) {
-            av_packet_unref(packet);
+        if (producerFinished) break;
+        if (!haveItem) {
+            // The buffer ran dry: the decoder is behind.
+            if (bufferFilled) window.lowestBuffered = 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
 
-        // Drain delayed frames before looping, including very short clips.
-        result = avcodec_send_packet(decoder, atEnd ? nullptr : packet);
-        av_packet_unref(packet);
-        if (result < 0 && !atEnd) {
-            continue;
-        }
-
-        while (avcodec_receive_frame(decoder, decoded) == 0) {
-            if (!sessionAlive()) {
+        if (!item) {
+            // End of a pass.
+            if (!presentedThisLoop) {
+                endReason = "the video produced no displayable frames";
                 break;
             }
+            // Hold the final frame for its duration. Without this, one-frame
+            // clips spin as fast as they can decode and loops run too quickly.
+            while (sessionAlive() &&
+                   Clock::now() < playbackStart + ToClockDuration(lastFrameEndSeconds)) {
+                if (!PlaybackGate::MayAdvance()) {
+                    if (!waitWhilePaused()) {
+                        break;
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            if (!sessionAlive()) break;
+            firstTimestamp = AV_NOPTS_VALUE;
+            fallbackFrame = 0;
+            presentedThisLoop = false;
+            consecutiveDrops = 0;
+            lastFrameEndSeconds = 0.0;
+            needAnchor = true;
+            // Tell the audio thread so it restarts together with the picture.
+            timeline->loopGeneration.fetch_add(1, std::memory_order_acq_rel);
+            continue;
+        }
+        av_frame_unref(decoded);
+        av_frame_move_ref(decoded, item);
+        av_frame_free(&item);
 
+        {
             const int decodedWidth = decoded->width;
             const int decodedHeight = decoded->height;
-            if (!VideoScaling::ApplyCenterCrop(decoded, contentRect.width,
-                                               contentRect.height)) {
-                return fail("a decoded frame could not be cropped");
-            }
-
-            VideoScaling::EnsureColorMetadata(decoded);
 
             const std::int64_t timestamp = decoded->best_effort_timestamp;
             if (firstTimestamp == AV_NOPTS_VALUE &&
@@ -969,17 +1292,57 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                 Clock::now() > dueTime() + ToClockDuration(frameDuration) &&
                 consecutiveDrops < kMaximumConsecutiveDroppedFrames) {
                 ++consecutiveDrops;
-                if (!loggedDroppedFrames) {
+                ++window.dropped;
+                // A frame or two can be late while playback starts; only
+                // steady dropping is worth a warning.
+                if (!loggedDroppedFrames && totalSeconds > 0.0 &&
+                    totalDropped + window.dropped > 30) {
                     loggedDroppedFrames = true;
                     spdlog::warn(
                         "Video decoding is falling behind its clock; late "
                         "frames are being dropped. Consider a lower-resolution "
-                        "video or a lighter ScalingAlgorithm");
+                        "or lower-frame-rate video, or a lighter ScalingAlgorithm");
                 }
                 av_frame_unref(decoded);
+                maybeReport();
                 continue;
             }
             consecutiveDrops = 0;
+            const auto convertStart = Clock::now();
+            window.lateLongest = std::max(window.lateLongest,
+                Clock::duration(std::max(Clock::duration::zero(), convertStart - dueTime())));
+
+            AVFrame* source = decoded;
+            // Where the picture goes: the whole content rect (cropping the
+            // video to fill it), or, with VideoFit=Fit, the largest rect of
+            // the video's own shape inside it, leaving black bars.
+            VideoLayout::OutputRect target = contentRect;
+            if (Config::FitWholeVideo()) {
+                AVRational sampleAspect = source->sample_aspect_ratio;
+                if (sampleAspect.num <= 0 || sampleAspect.den <= 0) {
+                    sampleAspect = stream->sample_aspect_ratio;
+                }
+                if (sampleAspect.num <= 0 || sampleAspect.den <= 0) sampleAspect = { 1, 1 };
+                std::uint64_t displayWidth =
+                    static_cast<std::uint64_t>(source->width) * static_cast<std::uint64_t>(sampleAspect.num);
+                std::uint64_t displayHeight =
+                    static_cast<std::uint64_t>(source->height) * static_cast<std::uint64_t>(sampleAspect.den);
+                while (displayWidth > 0xFFFFFFFFULL || displayHeight > 0xFFFFFFFFULL) {
+                    displayWidth >>= 1;
+                    displayHeight >>= 1;
+                }
+                const VideoLayout::OutputRect inner = VideoLayout::ComputeAspectFitRect(
+                    contentRect.width, contentRect.height,
+                    static_cast<std::uint32_t>(displayWidth), static_cast<std::uint32_t>(displayHeight));
+                if (inner.width > 0 && inner.height > 0) {
+                    target = { contentRect.x + inner.x, contentRect.y + inner.y, inner.width,
+                        inner.height };
+                }
+            }
+            if (!VideoScaling::ApplyCenterCrop(source, target.width, target.height)) {
+                return fail("a decoded frame could not be cropped");
+            }
+            VideoScaling::EnsureColorMetadata(source);
 
             std::shared_ptr<VideoFrame> frame;
             for (auto& candidate : framePool_) {
@@ -1009,23 +1372,31 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                 av_frame_unref(decoded);
                 return fail("memory for a video frame could not be allocated");
             }
-            // The frame pool is rebuilt between sessions. Newly grown vector
-            // storage initializes the untouched aspect padding to black.
+            // The frame pool is rebuilt between sessions, so new storage
+            // starts black; a reused frame drawn with another layout is
+            // cleared so its bars do not keep old pixels.
+            const std::uint64_t layout = (static_cast<std::uint64_t>(target.x) << 48) |
+                (static_cast<std::uint64_t>(target.y) << 32) |
+                (static_cast<std::uint64_t>(target.width) << 16) | target.height;
+            if (frame->layout != layout) {
+                if (frame->layout != 0) std::ranges::fill(frame->pixels, std::uint8_t{ 0 });
+                frame->layout = layout;
+            }
             AVFrame outputFrame{};
             outputFrame.format = AV_PIX_FMT_BGRA;
-            outputFrame.width = static_cast<int>(contentRect.width);
-            outputFrame.height = static_cast<int>(contentRect.height);
+            outputFrame.width = static_cast<int>(target.width);
+            outputFrame.height = static_cast<int>(target.height);
             outputFrame.data[0] =
                 frame->pixels.data() +
-                static_cast<std::size_t>(contentRect.y) * frame->rowPitch +
-                static_cast<std::size_t>(contentRect.x) * 4;
+                static_cast<std::size_t>(target.y) * frame->rowPitch +
+                static_cast<std::size_t>(target.x) * 4;
             outputFrame.linesize[0] = static_cast<int>(frame->rowPitch);
-            outputFrame.color_primaries = decoded->color_primaries;
-            outputFrame.color_trc = decoded->color_trc;
+            outputFrame.color_primaries = source->color_primaries;
+            outputFrame.color_trc = source->color_trc;
             outputFrame.colorspace = AVCOL_SPC_RGB;
             outputFrame.color_range = AVCOL_RANGE_JPEG;
             VideoScaling::EnsureColorMetadata(&outputFrame);
-            if (!converter.Scale(decoded, &outputFrame,
+            if (!converter.Scale(source, &outputFrame,
                                  Config::ScalerAlgorithm(),
                                  Config::HdrToneMapping())) {
                 spdlog::warn("FFmpeg could not scale a decoded video frame: "
@@ -1057,7 +1428,7 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
             }
             if (!loggedScalingInfo) {
                 const auto pixelFormat =
-                    static_cast<AVPixelFormat>(decoded->format);
+                    static_cast<AVPixelFormat>(source->format);
                 spdlog::info(
                     "Preparing decoded frame: {}x{}, pixel format {}; {} "
                     "scaling to content rect ({}, {}) {}x{} on {}x{} carrier",
@@ -1070,12 +1441,18 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
                     : converter.ToneMappingHdr()
                         ? std::string_view("HDR tone-mapped (to SDR)")
                         : ScalingAlgorithmName(converter.ActiveAlgorithm()),
-                    contentRect.x, contentRect.y, contentRect.width,
-                    contentRect.height, outputWidth, outputHeight);
+                    target.x, target.y, target.width,
+                    target.height, outputWidth, outputHeight);
                 loggedScalingInfo = true;
             }
             frame->serial = nextFrameSerial_++;
             frame->session = session;
+            {
+                const auto convertTime = Clock::now() - convertStart;
+                window.convertTotal += convertTime;
+                window.convertLongest = std::max(window.convertLongest, convertTime);
+                ++window.shown;
+            }
             {
                 std::scoped_lock lock(wakeMutex_);
                 if (SessionActive(session)) {
@@ -1087,43 +1464,11 @@ bool VideoPlayer::DecodeSession(const VideoRequest& request,
             timeline->positionSeconds.store(std::max(0.0, presentationSeconds),
                                             std::memory_order_release);
             av_frame_unref(decoded);
-        }
-        if (atEnd) {
-            if (!presentedThisLoop) {
-                endReason = "the video produced no displayable frames";
-                break;
-            }
-            // Hold the final frame for its duration. Without this, one-frame
-            // clips spin as fast as they can decode and loops run too quickly.
-            while (sessionAlive() &&
-                   Clock::now() < playbackStart + ToClockDuration(lastFrameEndSeconds)) {
-                if (!PlaybackGate::MayAdvance()) {
-                    if (!waitWhilePaused()) {
-                        break;
-                    }
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                }
-            }
-            if (!sessionAlive()) break;
-            const std::int64_t seekTarget =
-                stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
-            if (av_seek_frame(format, videoStream, seekTarget, AVSEEK_FLAG_BACKWARD) < 0) {
-                endReason = "the video reached its end and could not loop";
-                break;
-            }
-            avcodec_flush_buffers(decoder);
-            firstTimestamp = AV_NOPTS_VALUE;
-            fallbackFrame = 0;
-            presentedThisLoop = false;
-            consecutiveDrops = 0;
-            lastFrameEndSeconds = 0.0;
-            needAnchor = true;
-            // Tell the audio thread so it restarts together with the picture.
-            timeline->loopGeneration.fetch_add(1, std::memory_order_acq_rel);
+            maybeReport();
         }
     }
 
+    report(true);
     spdlog::info("Stopped decoding main-menu session {}", session);
     if (sessionAlive() && !endReason.empty()) {
         return fail(std::move(endReason));

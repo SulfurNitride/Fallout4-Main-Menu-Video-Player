@@ -42,7 +42,7 @@ If upgrading from an experimental 0.1.x installation, uninstall the old package 
 
 Both folders support subfolders.
 
-Common formats such as MP4, MKV, AVI, MOV, WebM, WMV, and MPEG are supported. The main-menu folder also supports native Fallout 4 BK2 videos.
+Common formats such as MP4, MKV, AVI, MOV, WebM, WMV, and MPEG are supported, with codecs including H.264, HEVC, VP9 and AV1. The main-menu folder also supports native Fallout 4 BK2 videos.
 
 When `MatchWindowAspect=1`, MMVP looks for a BK2 in `MainMenuVideos` whose aspect ratio matches Fallout's window and uses it as the stable main-menu carrier. This avoids fitting an ultrawide video inside the packaged 16:9 carrier and then having Fallout fit that carrier again. The packaged carrier remains the fallback when no matching BK2 is available, so non-16:9 MP4/MKV-only setups may still be letterboxed by Fallout. Set `MatchWindowAspect=0` if another menu mod already handles aspect correction.
 
@@ -58,7 +58,7 @@ MMVP uses auto-threaded Bicubic scaling by default when a video does not match t
 | `Area` | A video is larger than the menu and is being shrunk. When a video is being enlarged (the usual case) it looks identical to Bilinear. |
 | `Point` | Pixel art or very low-resolution videos. Blocky nearest-neighbour scaling that keeps edges crisp. |
 
-Videos fill the detected presentation frame, so only source content outside that final aspect ratio is center-cropped. If decoding cannot keep up, MMVP drops late frames instead of falling behind the audio, and records a note in the log suggesting a lighter option.
+By default (`VideoFit=Fit`) the whole video is shown, with black bars when its aspect ratio differs from the menu's; `VideoFit=Fill` crops it to fill the menu instead. If decoding cannot keep up, MMVP drops late frames instead of falling behind the audio, and records a note in the log suggesting a lighter option.
 
 HDR videos (HDR10/PQ and HLG) are converted to SDR automatically, because Fallout's menu is SDR-only. This does not depend on your display. Set `HdrToneMapping=0` to show them unconverted.
 

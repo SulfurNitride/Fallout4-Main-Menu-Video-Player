@@ -16,5 +16,5 @@ cmake \
 
 # The shared core and its smoke tests; the game adapters are added per game.
 cmake --build /work/build/x86-windows \
-    --target mmvp_core mmvp_menu_smoke mmvp_decode_smoke mmvp_layout_smoke \
+    --target mmvp_core mmvp_menu_smoke mmvp_decode_smoke mmvp_decode_benchmark mmvp_layout_smoke \
              mmvp_scaler_smoke mmvp_audio_smoke MainMenuVideoPlayerOblivion package_oblivion --parallel

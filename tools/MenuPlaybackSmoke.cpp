@@ -26,7 +26,8 @@ namespace
 int wmain(int argc, wchar_t** argv)
 {
     try {
-        Require(argc == 2, "usage: mmvp_menu_smoke <video fixture>");
+        Require(argc == 2 || argc == 3,
+            "usage: mmvp_menu_smoke <video fixture> [play-seconds at 3840x2160]");
         const auto fixture = std::filesystem::absolute(argv[1]);
         const auto previous = std::filesystem::current_path();
         const auto directory = std::filesystem::temp_directory_path() /
@@ -109,6 +110,19 @@ int wmain(int argc, wchar_t** argv)
         Require(!player.GetLatestFrame() && !menu.Active() && !menu.SuppressMenuMusic(),
                 "Leave retained playback state");
         std::cout << "Empty/broken media, recursive Unicode paths, decode, stop/restart, resize, volume and rapid transitions passed\n";
+        if (argc == 3) {
+            // Play like a game would: one frame request per 60 Hz tick, so the
+            // playback report in the log can be checked outside a game.
+            const auto seconds = std::wcstoul(argv[2], nullptr, 10);
+            menu.Enter();
+            const auto end = GetTickCount64() + seconds * 1000ULL;
+            while (GetTickCount64() < end) {
+                (void)menu.Update(3840, 2160);
+                std::this_thread::sleep_for(std::chrono::microseconds(16667));
+            }
+            menu.Leave();
+            std::cout << "Played for " << seconds << " s\n";
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

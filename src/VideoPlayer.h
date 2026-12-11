@@ -110,6 +110,17 @@ class VideoPlayer
     std::atomic<float> volume_{ 1.0F };
     std::atomic<State> state_{ State::Idle };
     std::atomic<std::shared_ptr<const VideoFrame>> latestFrame_;
+    // How the game picks frames up, for the playback report. GetLatestFrame
+    // updates it; the decode thread reads and resets it.
+    struct Pickup
+    {
+        std::atomic<std::uint64_t> lastSerial{ 0 };
+        std::atomic<std::int64_t> lastNewFrameTicks{ 0 };
+        std::atomic<std::uint32_t> requests{ 0 };
+        std::atomic<std::uint32_t> newFrames{ 0 };
+        std::atomic<std::int64_t> longestGapTicks{ 0 };
+    };
+    mutable Pickup pickup_;
     std::array<std::shared_ptr<VideoFrame>, 3> framePool_;
     std::uint64_t nextFrameSerial_{ 1 };
     // Threads must be constructed after, and joined before, the state they use.

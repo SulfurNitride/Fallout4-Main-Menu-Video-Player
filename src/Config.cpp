@@ -14,6 +14,10 @@ namespace
     bool matchWindowAspect{ true };
     ScalingAlgorithm scalerAlgorithm{ ScalingAlgorithm::Bicubic };
     bool hdrToneMapping{ true };
+    std::uint32_t decoderThreads{ 0 };
+    HardwareDecoding hardwareDecoding{ HardwareDecoding::Auto };
+    std::uint32_t decodeAheadFrames{ 20 };
+    bool fitWholeVideo{ true };
     std::filesystem::path mainMenuDirectory{
         "Data/MainMenuVideos"
     };
@@ -135,6 +139,31 @@ namespace
         spdlog::warn("Unknown ScalingAlgorithm value; using Bicubic");
         return ScalingAlgorithm::Bicubic;
     }
+
+    HardwareDecoding ReadHardwareDecoding(const std::filesystem::path& path)
+    {
+        std::array<wchar_t, 64> buffer{};
+        GetPrivateProfileStringW(L"Video", L"HardwareDecoding", L"Auto", buffer.data(),
+            static_cast<DWORD>(buffer.size()), path.c_str());
+        struct Choice
+        {
+            const wchar_t* name;
+            HardwareDecoding mode;
+        };
+        constexpr Choice choices[]{
+            { L"Auto", HardwareDecoding::Auto },
+            { L"Off", HardwareDecoding::Off },
+            { L"0", HardwareDecoding::Off },
+            { L"D3D11VA", HardwareDecoding::D3D11VA },
+            { L"D3D12VA", HardwareDecoding::D3D12VA },
+            { L"DXVA2", HardwareDecoding::DXVA2 },
+        };
+        for (const auto& choice : choices) {
+            if (_wcsicmp(buffer.data(), choice.name) == 0) return choice.mode;
+        }
+        spdlog::warn("Unknown HardwareDecoding value; using Auto");
+        return HardwareDecoding::Auto;
+    }
 }
 
 void Config::Load(const HMODULE module)
@@ -181,6 +210,22 @@ void Config::Load(const HMODULE module)
     scalerAlgorithm = ReadScalingAlgorithm(path);
     hdrToneMapping =
         GetPrivateProfileIntW(L"Video", L"HdrToneMapping", 1, path.c_str()) != 0;
+    decoderThreads = ReadUnsigned(path, L"Video", L"DecoderThreads", 0, 0, 64);
+    hardwareDecoding = ReadHardwareDecoding(path);
+    decodeAheadFrames = ReadUnsigned(path, L"Video", L"DecodeAheadFrames", 20, 1, 240);
+    {
+        std::array<wchar_t, 16> fit{};
+        GetPrivateProfileStringW(L"Video", L"VideoFit", L"Fit", fit.data(),
+            static_cast<DWORD>(fit.size()), path.c_str());
+        if (_wcsicmp(fit.data(), L"Fill") == 0) {
+            fitWholeVideo = false;
+        } else if (_wcsicmp(fit.data(), L"Fit") == 0) {
+            fitWholeVideo = true;
+        } else {
+            spdlog::warn("Unknown VideoFit value; using Fit");
+            fitWholeVideo = true;
+        }
+    }
     mainMenuDirectory = ReadPath(
         path,
         L"MainMenuDirectory",
@@ -216,7 +261,8 @@ void Config::Load(const HMODULE module)
         "Configuration: EnableNativeMainMenuBink={}, "
         "MuteVanillaMenuMusic={}, PlayVideoAudio={}, KeepPlayingWhenBorderless={}, "
         "RecursiveMediaScan={}, MatchWindowAspect={}, ScalingAlgorithm={}, "
-        "HdrToneMapping={}",
+        "HdrToneMapping={}, DecoderThreads={}, HardwareDecoding={}, DecodeAheadFrames={}, "
+        "VideoFit={}",
         enableNativeMainMenuBink,
         muteVanillaMenuMusic,
         playVideoAudio,
@@ -224,7 +270,11 @@ void Config::Load(const HMODULE module)
         recursiveMediaScan,
         matchWindowAspect,
         ScalingAlgorithmName(scalerAlgorithm),
-        hdrToneMapping);
+        hdrToneMapping,
+        decoderThreads,
+        HardwareDecodingName(hardwareDecoding),
+        decodeAheadFrames,
+        fitWholeVideo ? "Fit" : "Fill");
     spdlog::info(
         "Media directories: main menu='{}', main-menu audio='{}'",
         MainMenuMedia::Utf8Path(mainMenuDirectory),
@@ -286,6 +336,26 @@ ScalingAlgorithm Config::ScalerAlgorithm() noexcept
 bool Config::HdrToneMapping() noexcept
 {
     return hdrToneMapping;
+}
+
+std::uint32_t Config::DecoderThreads() noexcept
+{
+    return decoderThreads;
+}
+
+HardwareDecoding Config::VideoHardwareDecoding() noexcept
+{
+    return hardwareDecoding;
+}
+
+std::uint32_t Config::DecodeAheadFrames() noexcept
+{
+    return decodeAheadFrames;
+}
+
+bool Config::FitWholeVideo() noexcept
+{
+    return fitWholeVideo;
 }
 
 std::filesystem::path Config::MainMenuDirectory()
